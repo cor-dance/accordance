@@ -51,7 +51,10 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut cli = CliArgs::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let mut need = |flag: &str| args.next().ok_or_else(|| format!("missing value for {flag}"));
+        let mut need = |flag: &str| {
+            args.next()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
         match arg.as_str() {
             "-h" | "--help" => {
                 print_help();
@@ -153,7 +156,10 @@ fn build_server_config(cli: CliArgs) -> Result<ServerConfig, String> {
         .max_frame_size
         .or(file_cfg.max_frame_size)
         .unwrap_or(DEFAULT_MAX_FRAME_SIZE);
-    let encoding = cli.encoding.or(file_cfg.encoding).unwrap_or(WireEncoding::Xml);
+    let encoding = cli
+        .encoding
+        .or(file_cfg.encoding)
+        .unwrap_or(WireEncoding::Xml);
 
     let mut namespaces = file_cfg.namespaces.unwrap_or_default();
     if let Some(uri) = cli.framing_ns {

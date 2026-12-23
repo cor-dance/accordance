@@ -125,22 +125,23 @@ pub fn noop_handler<'g>() -> StanzaHandler<'g> {
     Rc::new(|_| Box::pin(async { Ok(None) }))
 }
 
+/// Callback invoked when a router's summarized interest set changes.
+pub type SummarySync<'g> = Rc<dyn Fn(&[Interest]) + 'g>;
+
 enum UpstreamLink<'g> {
     Local {
         parent: Router<'g>,
         owner_in_parent: OwnerId,
     },
     Remote {
-        sync_summary: Rc<dyn Fn(&[Interest]) + 'g>,
+        sync_summary: SummarySync<'g>,
         forward: StanzaHandler<'g>,
     },
 }
 
 #[derive(Clone)]
 enum Selected<'g> {
-    Single {
-        handler: StanzaHandler<'g>,
-    },
+    Single { handler: StanzaHandler<'g> },
     Broadcast(Vec<StanzaHandler<'g>>),
 }
 
@@ -160,6 +161,16 @@ struct RouterState<'g> {
 /// Lightweight handle to a stanza router node running on the local thread.
 ///
 /// Cloning a `Router` returns another handle to the same underlying node.
+///
+/// ```
+/// use accordance::Router;
+/// use exi::strings::{GlobalConfig, GlobalStrings};
+///
+/// let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+/// let router = Router::new(&strings, "Example.COM.");
+/// assert_eq!(router.domain(), "example.com");
+/// assert!(router.is_root());
+/// ```
 pub struct Router<'g> {
     inner: Rc<RefCell<RouterState<'g>>>,
 }
@@ -248,7 +259,11 @@ impl<'g> Router<'g> {
         interest: Interest,
         handler: StanzaHandler<'g>,
     ) -> Result<EntryId, IndexError> {
-        let id = self.inner.borrow_mut().index.insert(owner, interest, handler)?;
+        let id = self
+            .inner
+            .borrow_mut()
+            .index
+            .insert(owner, interest, handler)?;
         self.sync_upstream();
         Ok(id)
     }
@@ -297,7 +312,7 @@ impl<'g> Router<'g> {
     /// Connect this router to a remote upstream peer over the wire.
     pub fn connect_remote_upstream(
         &self,
-        sync_summary: Rc<dyn Fn(&[Interest]) + 'g>,
+        sync_summary: SummarySync<'g>,
         forward: StanzaHandler<'g>,
     ) {
         self.disconnect_upstream();
@@ -368,7 +383,7 @@ impl<'g> Router<'g> {
                 entries: Vec<(Interest, StanzaHandler<'g>)>,
             },
             Remote {
-                sync_summary: Rc<dyn Fn(&[Interest]) + 'g>,
+                sync_summary: SummarySync<'g>,
                 summary: Vec<Interest>,
             },
         }
@@ -442,7 +457,7 @@ impl<'g> Router<'g> {
         iq: Stanza<'g>,
         timeout: Duration,
     ) -> Result<Stanza<'g>, RouterError> {
-        let id = iq.id().ok_or(RouterError::MissingIqId)?;
+        let id = iq.id().ok_or(RouterError::MissingIqId)?.to_owned();
         let (tx, rx) = oneshot::channel();
         self.inner.borrow_mut().pending_iqs.insert(id.clone(), tx);
 
@@ -486,7 +501,7 @@ impl<'g> Router<'g> {
             if stanza.is_iq_reply()
                 && let Some(id) = stanza.id()
             {
-                let waiter = router.inner.borrow_mut().pending_iqs.remove(&id);
+                let waiter = router.inner.borrow_mut().pending_iqs.remove(id);
                 if let Some(tx) = waiter {
                     let _ = tx.send(stanza);
                     return Ok(None);
@@ -519,8 +534,8 @@ impl<'g> Router<'g> {
                         }
                     }
                 }
-                filters.sort_by(|a, b| b.0.cmp(&a.0));
-                handlers.sort_by(|a, b| b.0.cmp(&a.0));
+                filters.sort_by_key(|a| std::cmp::Reverse(a.0));
+                handlers.sort_by_key(|a| std::cmp::Reverse(a.0));
                 (filters, taps, handlers)
             };
 
@@ -539,7 +554,7 @@ impl<'g> Router<'g> {
 
             // 4. Execute taps on cloned copies with full error isolation.
             for tap in taps {
-                match current.try_clone(strings) {
+                match current.try_clone() {
                     Ok(cloned) => {
                         if let Err(err) = tap(cloned).await {
                             tracing::warn!(error = %err, "tap handler failed");
@@ -610,9 +625,9 @@ impl<'g> Router<'g> {
             // Keep a minimal error template only when this is an IQ request.
             let error_template = if current.is_iq_request() {
                 Some((
-                    current.id(),
-                    current.from_raw(),
-                    current.to_raw(),
+                    current.id().map(str::to_owned),
+                    current.from_raw().map(str::to_owned),
+                    current.to_raw().map(str::to_owned),
                     current.kind(),
                 ))
             } else {
@@ -623,7 +638,7 @@ impl<'g> Router<'g> {
                 Selected::Broadcast(list) => {
                     let mut last_reply = None;
                     for handler in &list {
-                        let stz = match current.try_clone(strings) {
+                        let stz = match current.try_clone() {
                             Ok(c) => c,
                             Err(err) => {
                                 tracing::warn!(error = %err, "broadcast clone failed");
@@ -740,7 +755,12 @@ pub fn blake2b_32(data: &[u8]) -> u32 {
 
 fn build_error_from_template<'g>(
     strings: &'g GlobalStrings,
-    tmpl: &(Option<String>, Option<String>, Option<String>, crate::stanza::StanzaKind),
+    tmpl: &(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        crate::stanza::StanzaKind,
+    ),
     err: &StanzaError,
 ) -> Result<Stanza<'g>, StanzaCodecError> {
     let (id, from, to, kind) = tmpl;

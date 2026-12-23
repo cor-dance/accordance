@@ -33,7 +33,13 @@ fn attach_ping(router: &Router<'_>, jid: &str) -> accordance::OwnerId {
         .register_interest(
             owner,
             interest,
-            sync_handler(move |stanza| Ok(Some(stanza.make_iq_result(strings).map_err(|e| HandlerError::Internal(e.to_string()))?))),
+            sync_handler(move |stanza| {
+                Ok(Some(
+                    stanza
+                        .make_iq_result(strings)
+                        .map_err(|e| HandlerError::Internal(e.to_string()))?,
+                ))
+            }),
         )
         .unwrap();
     owner
@@ -156,7 +162,7 @@ async fn ping_version_disco_and_service_unavailable() {
         )
         .await
         .unwrap();
-    assert_eq!(ping_reply.stanza_type().as_deref(), Some("result"));
+    assert_eq!(ping_reply.stanza_type(), Some("result"));
     assert_eq!(ping_reply.to().unwrap().full(), "alice@example.com");
     assert_eq!(ping_reply.from().unwrap().full(), "example.com");
 
@@ -174,12 +180,17 @@ async fn ping_version_disco_and_service_unavailable() {
         )
         .await
         .unwrap();
-    assert_eq!(ver_reply.stanza_type().as_deref(), Some("result"));
+    assert_eq!(ver_reply.stanza_type(), Some("result"));
     let ver_name = ver_reply
         .xpath("string(//v:name)", &[("v", VERSION_NS)])
         .unwrap();
     assert_eq!(
-        ver_name.first().unwrap().as_atomic().unwrap().to_xpath_string(),
+        ver_name
+            .first()
+            .unwrap()
+            .as_atomic()
+            .unwrap()
+            .to_xpath_string(),
         "accordance"
     );
 
@@ -221,7 +232,7 @@ async fn ping_version_disco_and_service_unavailable() {
         )
         .await
         .unwrap();
-    assert_eq!(missing.stanza_type().as_deref(), Some("error"));
+    assert_eq!(missing.stanza_type(), Some("error"));
     assert!(
         !missing
             .xpath("//e:service-unavailable", &[("e", STANZA_ERROR_NS)])
@@ -280,10 +291,10 @@ async fn filter_tap_error_isolation_and_affinity_modes() {
                 .with_to("*")
                 .with_role(InterestRole::Tap),
             sync_handler(move |stanza| {
-                assert_eq!(stanza.attr("filtered").as_deref(), Some("1"));
+                assert_eq!(stanza.attr("filtered"), Some("1"));
                 tapped_c
                     .borrow_mut()
-                    .push(stanza.to_raw().unwrap_or_default());
+                    .push(stanza.to_raw().unwrap_or_default().to_owned());
                 Ok(None)
             }),
         )
@@ -446,11 +457,17 @@ async fn xpath_guarded_routing() {
     )
     .unwrap();
 
-    let r1 = router.request(restart, Duration::from_secs(2)).await.unwrap();
-    assert_eq!(r1.stanza_type().as_deref(), Some("result"));
+    let r1 = router
+        .request(restart, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(r1.stanza_type(), Some("result"));
 
-    let r2 = router.request(status, Duration::from_secs(2)).await.unwrap();
-    assert_eq!(r2.stanza_type().as_deref(), Some("error"));
+    let r2 = router
+        .request(status, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(r2.stanza_type(), Some("error"));
     assert_eq!(r2.error().unwrap().condition, "service-unavailable");
 }
 
@@ -550,7 +567,7 @@ async fn sibling_routing_and_default_up_without_loops() {
         )
         .await
         .unwrap();
-    assert_eq!(ver_reply.stanza_type().as_deref(), Some("result"));
+    assert_eq!(ver_reply.stanza_type(), Some("result"));
     assert_eq!(
         ver_reply
             .xpath("string(//v:name)", &[("v", VERSION_NS)])
@@ -603,7 +620,7 @@ async fn sibling_routing_and_default_up_without_loops() {
         )
         .await
         .unwrap();
-    assert_eq!(missing.stanza_type().as_deref(), Some("error"));
+    assert_eq!(missing.stanza_type(), Some("error"));
     assert_eq!(missing.error().unwrap().condition, "service-unavailable");
 }
 
@@ -635,7 +652,7 @@ async fn three_level_tree_propagation_and_disconnect() {
         )
         .await
         .unwrap();
-    assert_eq!(reply.stanza_type().as_deref(), Some("result"));
+    assert_eq!(reply.stanza_type(), Some("result"));
 
     // Detaching on grandchild withdraws all the way to root.
     grandchild.unregister_owner(ping_owner);

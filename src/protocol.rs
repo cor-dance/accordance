@@ -15,7 +15,8 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use exi::grammar::GrammarSet;
+use exi::grammar::{GrammarRegistry, GrammarSet, Grammars};
+use exi::strings::GlobalStrings;
 use exi::{Coding, Header, Options};
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,13 @@ pub const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
 /// Keeping these configurable allows deployments to adopt future XEP
 /// namespace revisions or interoperate with alternate namespaces without
 /// rebuilding the router.
+///
+/// ```
+/// use accordance::{FRAMING_NS, INTEREST_NS, ProtocolNamespaces};
+/// let ns = ProtocolNamespaces::default();
+/// assert!(ns.is_framing_ns(FRAMING_NS));
+/// assert!(ns.is_interest_ns(INTEREST_NS));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProtocolNamespaces {
@@ -133,16 +141,23 @@ impl FromStr for WireEncoding {
         match s.to_ascii_lowercase().as_str() {
             "xml" => Ok(WireEncoding::Xml),
             "exi" => Ok(WireEncoding::Exi),
-            other => Err(format!("unknown wire encoding: {other:?} (expected 'xml' or 'exi')")),
+            other => Err(format!(
+                "unknown wire encoding: {other:?} (expected 'xml' or 'exi')"
+            )),
         }
     }
 }
 
 /// Shared, thread-safe (`Send + Sync`) EXI grammar and encoding options.
+///
+/// Supports a default grammar set plus optional named `(schema_id, GrammarSet)`
+/// entries resolved at decode time via [`exi::grammar::GrammarRegistry`].
 #[derive(Clone)]
 pub struct ExiCodecConfig {
-    /// Shared grammar set (schema-less by default, or loaded from `.exig`).
+    /// Default grammar set (schema-less by default, or loaded from `.exig`).
     pub grammars: Arc<GrammarSet>,
+    /// Optional additional schema-informed grammars keyed by EXI `schemaId`.
+    pub named_grammars: Vec<(String, Arc<GrammarSet>)>,
     /// EXI coding options for outbound frames.
     pub options: Options,
     /// Header format written on outbound EXI frames.
@@ -153,6 +168,7 @@ impl fmt::Debug for ExiCodecConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExiCodecConfig")
             .field("schema_informed", &self.grammars.is_schema_informed())
+            .field("named_grammar_count", &self.named_grammars.len())
             .field("options", &self.options)
             .field("header", &self.header)
             .finish()
@@ -167,6 +183,7 @@ impl Default for ExiCodecConfig {
             .expect("default EXI options must be valid");
         Self {
             grammars: Arc::new(GrammarSet::schemaless()),
+            named_grammars: Vec::new(),
             options,
             header: Header::WithOptions { cookie: false },
         }
@@ -182,6 +199,7 @@ impl ExiCodecConfig {
             .expect("byte-aligned EXI options must be valid");
         Self {
             grammars: Arc::new(GrammarSet::schemaless()),
+            named_grammars: Vec::new(),
             options,
             header: Header::WithOptions { cookie: false },
         }
@@ -201,5 +219,45 @@ impl ExiCodecConfig {
         let bytes = std::fs::read(path)?;
         Self::from_exig_bytes(&bytes)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
+    }
+
+    /// Register an additional grammar set under an explicit EXI `schemaId`.
+    pub fn register_grammar(
+        mut self,
+        schema_id: impl Into<String>,
+        grammars: Arc<GrammarSet>,
+    ) -> Self {
+        self.named_grammars.push((schema_id.into(), grammars));
+        self
+    }
+
+    /// Attach the default and all named grammars to a worker's `GlobalStrings`.
+    pub fn attach_all<'g>(
+        &'g self,
+        strings: &'g GlobalStrings,
+    ) -> Result<AttachedGrammars<'g>, exi::Error> {
+        let default = self.grammars.attach(strings)?;
+        let mut named = Vec::with_capacity(self.named_grammars.len());
+        for (id, set) in &self.named_grammars {
+            named.push((id.clone(), set.attach(strings)?));
+        }
+        Ok(AttachedGrammars { default, named })
+    }
+}
+
+/// Worker-local attached grammars ready to build an [`exi::grammar::GrammarRegistry`].
+pub struct AttachedGrammars<'g> {
+    pub default: Grammars<'g>,
+    pub named: Vec<(String, Grammars<'g>)>,
+}
+
+impl<'g> AttachedGrammars<'g> {
+    /// Build a [`GrammarRegistry`] borrowing these attached grammars.
+    pub fn registry(&'g self) -> GrammarRegistry<'g> {
+        let mut reg = GrammarRegistry::new(&self.default);
+        for (id, g) in &self.named {
+            reg.register(id.as_str(), g);
+        }
+        reg
     }
 }

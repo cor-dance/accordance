@@ -12,7 +12,7 @@ pub mod router;
 pub mod stanza;
 pub mod transport;
 
-pub use index::{EntryId, IndexError, IndexedInterest, InterestIndex, OwnerId};
+pub use index::{EntryId, IndexError, IndexedInterest, InterestIndex, OwnerId, XPathGuardPolicy};
 pub use interest::{
     DiscoIdentity, Interest, InterestAffinity, InterestCodecError, InterestMode, InterestRole,
     Specificity, SummaryKey, decode_interests_doc, encode_interests_doc, match_payload,
@@ -20,17 +20,20 @@ pub use interest::{
 };
 pub use jid::{JID, JidError};
 pub use protocol::{
-    DEFAULT_MAX_FRAME_SIZE, DISCO_INFO_NS, DISCO_ITEMS_NS, ExiCodecConfig, FRAMING_NS,
-    INTEREST_NS, ProtocolNamespaces, STANZA_ERROR_NS, WireEncoding, XMPP_ADDR_OID,
+    AttachedGrammars, DEFAULT_MAX_FRAME_SIZE, DISCO_INFO_NS, DISCO_ITEMS_NS, ExiCodecConfig,
+    FRAMING_NS, INTEREST_NS, ProtocolNamespaces, STANZA_ERROR_NS, WireEncoding, XMPP_ADDR_OID,
 };
 pub use router::{
-    HandlerError, HandlerFuture, Router, RouterError, StanzaHandler, async_handler, blake2b_32,
-    noop_handler, sync_handler,
+    HandlerError, HandlerFuture, Router, RouterError, StanzaHandler, SummarySync, async_handler,
+    blake2b_32, noop_handler, sync_handler,
 };
-pub use stanza::{Stanza, StanzaCodecError, StanzaError, StanzaKind, next_stanza_id};
+pub use stanza::{
+    EnvelopePeek, Stanza, StanzaCodecError, StanzaError, StanzaKind, next_stanza_id,
+    peek_exi_envelope,
+};
 pub use transport::{
     AclPolicy, AclRule, FrameCodec, LengthPrefixedFraming, PeerClient, RouterServer, ServerConfig,
     TlsMaterial, TlsPaths, TransportError, WireMessage, build_client_config, build_server_config,
-    decode_wire_message, encode_close, encode_control_error, encode_doc, encode_interests,
-    encode_open, extract_san_identities,
+    decode_wire_message, decode_wire_message_with_registry, encode_close, encode_control_error,
+    encode_doc, encode_interests, encode_open, extract_san_identities,
 };

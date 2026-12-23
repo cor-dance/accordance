@@ -3,15 +3,18 @@
 
 //! Fast-path `(kind, payload)` bucket index with compiled `exege` XPath 4.0 guards.
 //!
-//! Kept behind a dedicated module so it can later evolve into a compiled XPath
-//! decision tree evaluating shared predicates once across registered interests.
+//! Uses `exege` 0.4's `Send + Sync` [`CompiledXPath`], zero-clone
+//! [`CompiledXPath::matches_doc`], and AST inspection via [`CompiledXPath::expr`]
+//! for DoS/ACL safety gating.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
-use exege::xpath::{CompiledXPath, DynamicContext, StaticContext};
+use exege::xpath::ast::{Axis, Expr, LookupKey};
+use exege::xpath::{CompiledXPath, StaticContext};
 
-use crate::interest::{Interest, sequence_is_truthy};
+use crate::interest::Interest;
 use crate::stanza::Stanza;
 
 /// Opaque identifier for a peer / service / child router owning interests.
@@ -40,20 +43,235 @@ impl fmt::Display for IndexError {
 
 impl std::error::Error for IndexError {}
 
+/// Safety policy enforced on compiled XPath guards before registration.
+///
+/// Inspects [`CompiledXPath::expr`] to prevent peers from registering
+/// excessively deep or expensive expressions on a shared router.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct XPathGuardPolicy {
+    /// Maximum allowed AST nesting depth.
+    pub max_depth: usize,
+    /// Whether unbounded descendant axes (`//`, `descendant::`, `descendant-or-self::`) are allowed.
+    pub allow_descendant_axis: bool,
+}
+
+impl Default for XPathGuardPolicy {
+    fn default() -> Self {
+        Self {
+            max_depth: 16,
+            allow_descendant_axis: true,
+        }
+    }
+}
+
+impl XPathGuardPolicy {
+    /// Strict policy disallowing unbounded descendant axes and capping depth at 8.
+    pub fn strict() -> Self {
+        Self {
+            max_depth: 8,
+            allow_descendant_axis: false,
+        }
+    }
+
+    /// Validate a compiled XPath guard against this policy.
+    pub fn check(&self, compiled: &CompiledXPath) -> Result<(), String> {
+        self.visit(compiled.expr(), 0)
+    }
+
+    fn visit(&self, expr: &Expr, depth: usize) -> Result<(), String> {
+        if depth > self.max_depth {
+            return Err(format!(
+                "XPath AST depth exceeds maximum of {}",
+                self.max_depth
+            ));
+        }
+        let next = depth + 1;
+        match expr {
+            Expr::Literal(_)
+            | Expr::ContextItem
+            | Expr::Root
+            | Expr::VarRef(_)
+            | Expr::QName(_)
+            | Expr::NamedFunctionRef { .. } => Ok(()),
+            Expr::Step(step) => {
+                self.check_axis(step.axis)?;
+                for pred in &step.predicates {
+                    self.visit(pred, next)?;
+                }
+                Ok(())
+            }
+            Expr::DynamicStep {
+                axis,
+                keys,
+                predicates,
+            } => {
+                self.check_axis(*axis)?;
+                self.visit(keys, next)?;
+                for pred in predicates {
+                    self.visit(pred, next)?;
+                }
+                Ok(())
+            }
+            Expr::Path { base, step } => {
+                self.visit(base, next)?;
+                self.visit(step, next)
+            }
+            Expr::Filter { base, predicates } => {
+                self.visit(base, next)?;
+                for pred in predicates {
+                    self.visit(pred, next)?;
+                }
+                Ok(())
+            }
+            Expr::FunctionCall { args, .. } | Expr::Sequence(args) => {
+                for arg in args {
+                    self.visit(arg, next)?;
+                }
+                Ok(())
+            }
+            Expr::ArrayConstructor { items, .. } => {
+                for item in items {
+                    self.visit(item, next)?;
+                }
+                Ok(())
+            }
+            Expr::MapConstructor(entries) => {
+                for (k, v) in entries {
+                    self.visit(k, next)?;
+                    if let Some(val) = v {
+                        self.visit(val, next)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Lookup { base, key } => {
+                self.visit(base, next)?;
+                if let LookupKey::Expr(k) = key {
+                    self.visit(k, next)?;
+                }
+                Ok(())
+            }
+            Expr::UnaryLookup(LookupKey::Expr(k)) => self.visit(k, next),
+            Expr::UnaryLookup(_) => Ok(()),
+            Expr::Convert { expr, .. }
+            | Expr::Unary { expr, .. }
+            | Expr::InstanceOf { expr, .. }
+            | Expr::TreatAs { expr, .. }
+            | Expr::CastableAs { expr, .. }
+            | Expr::CastAs { expr, .. } => self.visit(expr, next),
+            Expr::Argument { value: Some(v), .. } => self.visit(v, next),
+            Expr::Argument { value: None, .. } => Ok(()),
+            Expr::Pipeline { left, right } | Expr::Binary { left, right, .. } => {
+                self.visit(left, next)?;
+                self.visit(right, next)
+            }
+            Expr::ButWith { record, changes } => {
+                self.visit(record, next)?;
+                self.visit(changes, next)
+            }
+            Expr::MethodCall { base, args, .. } | Expr::Arrow { base, args, .. } => {
+                self.visit(base, next)?;
+                for arg in args {
+                    self.visit(arg, next)?;
+                }
+                Ok(())
+            }
+            Expr::Construct { name, content, .. } => {
+                if let Some(n) = name {
+                    self.visit(n, next)?;
+                }
+                if let Some(c) = content {
+                    self.visit(c, next)?;
+                }
+                Ok(())
+            }
+            Expr::Namespaces { body, .. } => self.visit(body, next),
+            Expr::ForEach { input, body, .. } => {
+                self.visit(input, next)?;
+                self.visit(body, next)
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.visit(cond, next)?;
+                self.visit(then_branch, next)?;
+                self.visit(else_branch, next)
+            }
+            Expr::Let { bindings, body } | Expr::For { bindings, body } => {
+                for (_, val) in bindings {
+                    self.visit(val, next)?;
+                }
+                self.visit(body, next)
+            }
+            Expr::Quantified {
+                bindings,
+                satisfies,
+                ..
+            } => {
+                for (_, val) in bindings {
+                    self.visit(val, next)?;
+                }
+                self.visit(satisfies, next)
+            }
+            Expr::InlineFunction { body, .. } => self.visit(body, next),
+            Expr::DynamicCall { callee, args } => {
+                self.visit(callee, next)?;
+                for arg in args.iter().flatten() {
+                    self.visit(arg, next)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_axis(&self, axis: Axis) -> Result<(), String> {
+        if !self.allow_descendant_axis && matches!(axis, Axis::Descendant | Axis::DescendantOrSelf)
+        {
+            return Err("unbounded descendant axis is disallowed by XPath guard policy".to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// A single indexed interest entry paired with its target handle `T`.
 pub struct IndexedInterest<T> {
     pub id: EntryId,
     pub owner: OwnerId,
     pub interest: Interest,
-    pub compiled_xpath: Option<CompiledXPath>,
+    /// Shared, `Send + Sync` compiled XPath 4.0 guard (if present).
+    pub compiled_xpath: Option<Arc<CompiledXPath>>,
     pub target: T,
 }
 
 /// Fast-path bucket index over `(kind, payload)` with wildcard fallback.
+///
+/// ```
+/// use accordance::{Interest, InterestIndex, OwnerId, Stanza};
+/// use exi::strings::{GlobalConfig, GlobalStrings};
+///
+/// let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+/// let mut index = InterestIndex::new();
+/// index.insert(
+///     OwnerId(1),
+///     Interest::default().with_kind("iq").with_payload("{urn:xmpp:ping}ping"),
+///     "ping-handler",
+/// ).unwrap();
+/// let iq = Stanza::iq_get(
+///     &strings,
+///     Some("example.com"),
+///     None,
+///     Some("1"),
+///     Some(("urn:xmpp:ping", "ping")),
+/// ).unwrap();
+/// assert_eq!(index.matches(&iq, None).len(), 1);
+/// ```
 pub struct InterestIndex<T> {
     buckets: HashMap<(String, String), Vec<EntryId>>,
     entries: HashMap<EntryId, IndexedInterest<T>>,
     order: Vec<EntryId>,
+    policy: XPathGuardPolicy,
     next_id: u64,
 }
 
@@ -64,12 +282,18 @@ impl<T> Default for InterestIndex<T> {
 }
 
 impl<T> InterestIndex<T> {
-    /// Create an empty index.
+    /// Create an empty index with the default [`XPathGuardPolicy`].
     pub fn new() -> Self {
+        Self::with_policy(XPathGuardPolicy::default())
+    }
+
+    /// Create an empty index enforcing a custom [`XPathGuardPolicy`].
+    pub fn with_policy(policy: XPathGuardPolicy) -> Self {
         Self {
             buckets: HashMap::new(),
             entries: HashMap::new(),
             order: Vec::new(),
+            policy,
             next_id: 1,
         }
     }
@@ -96,7 +320,7 @@ impl<T> InterestIndex<T> {
         interest: Interest,
         target: T,
     ) -> Result<EntryId, IndexError> {
-        let compiled_xpath = compile_guard(&interest)?;
+        let compiled_xpath = compile_guard(&interest, &self.policy)?;
         let id = EntryId(self.next_id);
         self.next_id += 1;
 
@@ -140,8 +364,8 @@ impl<T> InterestIndex<T> {
 
     /// Atomically validate/compile all new entries and replace `owner`'s set.
     ///
-    /// If any new interest has an invalid XPath guard, the existing entries
-    /// for `owner` are left untouched.
+    /// If any new interest has an invalid or disallowed XPath guard, the
+    /// existing entries for `owner` are left untouched.
     pub fn replace_owner(
         &mut self,
         owner: OwnerId,
@@ -149,7 +373,7 @@ impl<T> InterestIndex<T> {
     ) -> Result<Vec<EntryId>, IndexError> {
         let mut compiled = Vec::with_capacity(new_entries.len());
         for (interest, target) in new_entries {
-            let xp = compile_guard(&interest)?;
+            let xp = compile_guard(&interest, &self.policy)?;
             compiled.push((interest, xp, target));
         }
 
@@ -231,10 +455,9 @@ impl<T> InterestIndex<T> {
                 continue;
             }
             if let Some(compiled) = &entry.compiled_xpath {
-                let ctx = DynamicContext::from_doc(stanza.document());
-                match compiled.evaluate(&ctx) {
-                    Ok(seq) if sequence_is_truthy(&seq) => {}
-                    Ok(_) => continue,
+                match compiled.matches_doc(stanza.document()) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
                     Err(err) => {
                         tracing::warn!(
                             xpath = ?entry.interest.xpath,
@@ -251,7 +474,10 @@ impl<T> InterestIndex<T> {
     }
 }
 
-fn compile_guard(interest: &Interest) -> Result<Option<CompiledXPath>, IndexError> {
+fn compile_guard(
+    interest: &Interest,
+    policy: &XPathGuardPolicy,
+) -> Result<Option<Arc<CompiledXPath>>, IndexError> {
     let Some(expr) = &interest.xpath else {
         return Ok(None);
     };
@@ -263,7 +489,11 @@ fn compile_guard(interest: &Interest) -> Result<Option<CompiledXPath>, IndexErro
         xpath: Some(expr.clone()),
         message: err.to_string(),
     })?;
-    Ok(Some(compiled))
+    policy.check(&compiled).map_err(|message| IndexError {
+        xpath: Some(expr.clone()),
+        message,
+    })?;
+    Ok(Some(Arc::new(compiled)))
 }
 
 #[cfg(test)]
@@ -319,7 +549,11 @@ mod tests {
             Some(("urn:xmpp:ping", "ping")),
         )
         .unwrap();
-        let matched: Vec<_> = index.matches(&ping, None).into_iter().map(|e| e.target).collect();
+        let matched: Vec<_> = index
+            .matches(&ping, None)
+            .into_iter()
+            .map(|e| e.target)
+            .collect();
         assert_eq!(matched, vec!["exact", "ns-wild"]);
 
         let excluded: Vec<_> = index
@@ -365,5 +599,25 @@ mod tests {
             .with_xpath("///[[[not valid xpath");
         assert!(index.replace_owner(owner, vec![(bad, "bad")]).is_err());
         assert_eq!(index.len(), 1);
+    }
+
+    #[test]
+    fn strict_xpath_guard_policy_blocks_descendants_and_deep_asts() {
+        let mut index = InterestIndex::with_policy(XPathGuardPolicy::strict());
+        let owner = OwnerId(1);
+
+        let anchored = Interest::default()
+            .with_kind("iq")
+            .with_xpath("/iq/c:command[@node='restart']")
+            .with_namespace("c", "http://jabber.org/protocol/commands");
+        assert!(index.insert(owner, anchored, "safe").is_ok());
+
+        let descendant = Interest::default().with_kind("iq").with_xpath("//foo");
+        assert!(index.insert(owner, descendant, "unsafe-desc").is_err());
+
+        let deep = Interest::default()
+            .with_kind("iq")
+            .with_xpath("/a/b/c/d/e/f/g/h/i/j");
+        assert!(index.insert(owner, deep, "unsafe-deep").is_err());
     }
 }

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
-use exege::xpath::{DynamicContext, StaticContext};
+use exege::xpath::StaticContext;
 use exi::dom::{Document, NodeId, NodeKind};
 use exi::strings::GlobalStrings;
 use serde::{Deserialize, Serialize};
@@ -190,6 +190,25 @@ pub type Specificity = (i32, u8, u8, u8, u8, u8);
 
 /// A serializable stanza interest rule combining fast-path envelope fields
 /// with an optional `exege` XPath 4.0 guard.
+///
+/// ```
+/// use accordance::{Interest, Stanza};
+/// use exi::strings::{GlobalConfig, GlobalStrings};
+///
+/// let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+/// let iq = Stanza::iq_get(
+///     &strings,
+///     Some("example.com"),
+///     None,
+///     Some("1"),
+///     Some(("urn:xmpp:ping", "ping")),
+/// ).unwrap();
+/// let interest = Interest::default()
+///     .with_kind("iq")
+///     .with_to("example.com")
+///     .with_payload("{urn:xmpp:ping}ping");
+/// assert!(interest.matches(&iq).unwrap());
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Interest {
@@ -359,7 +378,7 @@ impl Interest {
         if self.kind != "*" && stanza.kind().as_str() != self.kind {
             return false;
         }
-        if self.stanza_type != "*" && stanza.stanza_type().as_deref() != Some(self.stanza_type.as_str()) {
+        if self.stanza_type != "*" && stanza.stanza_type() != Some(self.stanza_type.as_str()) {
             return false;
         }
         if self.to != "*" {
@@ -388,17 +407,10 @@ impl Interest {
                 sc.bind_namespace(prefix, uri);
             }
             let compiled = sc.compile(xpath)?;
-            let ctx = DynamicContext::from_doc(stanza.document());
-            let seq = compiled.evaluate(&ctx)?;
-            return Ok(sequence_is_truthy(&seq));
+            return compiled.matches_doc(stanza.document());
         }
         Ok(true)
     }
-}
-
-/// Evaluate an XPath result sequence as a boolean guard.
-pub(crate) fn sequence_is_truthy(seq: &exege::xdm::Sequence) -> bool {
-    seq.effective_boolean_value().unwrap_or(!seq.is_empty())
 }
 
 /// Match a Clark-notation payload element name against an exact or `{ns}*` pattern.
@@ -421,9 +433,7 @@ pub fn match_payload(actual: &str, pattern: &str) -> bool {
 /// Preserves first-seen key order, collapses `affinity` to [`InterestAffinity::Any`],
 /// selects the maximum `priority`, and computes the deduplicated union of
 /// `features` and `identities`.
-pub fn summarize_interests<'a>(
-    interests: impl IntoIterator<Item = &'a Interest>,
-) -> Vec<Interest> {
+pub fn summarize_interests<'a>(interests: impl IntoIterator<Item = &'a Interest>) -> Vec<Interest> {
     struct Accum {
         priority: i32,
         features: Vec<String>,
@@ -545,13 +555,19 @@ pub fn encode_interests_doc<'g>(
 
     for item in interests {
         let el = doc.new_element((interest_ns, "interest"))?;
-        doc.set_attribute(el, "kind", &item.kind)?;
-        doc.set_attribute(el, "stanza-type", &item.stanza_type)?;
-        doc.set_attribute(el, "to", &item.to)?;
-        doc.set_attribute(el, "payload", &item.payload)?;
-        doc.set_attribute(el, "role", item.role.as_str())?;
-        doc.set_attribute(el, "affinity", item.affinity.as_str())?;
-        doc.set_attribute(el, "priority", &item.priority.to_string())?;
+        let priority_str = item.priority.to_string();
+        doc.set_attributes(
+            el,
+            &[
+                ("kind", &item.kind),
+                ("stanza-type", &item.stanza_type),
+                ("to", &item.to),
+                ("payload", &item.payload),
+                ("role", item.role.as_str()),
+                ("affinity", item.affinity.as_str()),
+                ("priority", &priority_str),
+            ],
+        )?;
 
         if let Some(xpath) = &item.xpath {
             let xp_el = doc.new_element((interest_ns, "xpath"))?;
@@ -605,12 +621,12 @@ pub fn decode_interests_doc(
     }
 
     let mode = match doc.attribute(root, "mode") {
-        Some(raw) => InterestMode::from_str(&raw).map_err(|_| {
-            InterestCodecError::InvalidAttribute {
+        Some(raw) => {
+            InterestMode::from_str(&raw).map_err(|_| InterestCodecError::InvalidAttribute {
                 attr: "mode",
                 value: raw,
-            }
-        })?,
+            })?
+        }
         None => InterestMode::Replace,
     };
 
@@ -653,28 +669,26 @@ fn decode_single_interest(
         item.payload = v;
     }
     if let Some(v) = doc.attribute(el, "role") {
-        item.role = InterestRole::from_str(&v).map_err(|_| {
-            InterestCodecError::InvalidAttribute {
+        item.role =
+            InterestRole::from_str(&v).map_err(|_| InterestCodecError::InvalidAttribute {
                 attr: "role",
                 value: v,
-            }
-        })?;
+            })?;
     }
     if let Some(v) = doc.attribute(el, "affinity") {
-        item.affinity = InterestAffinity::from_str(&v).map_err(|_| {
-            InterestCodecError::InvalidAttribute {
+        item.affinity =
+            InterestAffinity::from_str(&v).map_err(|_| InterestCodecError::InvalidAttribute {
                 attr: "affinity",
                 value: v,
-            }
-        })?;
+            })?;
     }
     if let Some(v) = doc.attribute(el, "priority") {
-        item.priority = v.parse::<i32>().map_err(|_| {
-            InterestCodecError::InvalidAttribute {
+        item.priority = v
+            .parse::<i32>()
+            .map_err(|_| InterestCodecError::InvalidAttribute {
                 attr: "priority",
                 value: v,
-            }
-        })?;
+            })?;
     }
 
     for sub in doc.children(el) {
@@ -813,11 +827,15 @@ mod tests {
                 .with_affinity(InterestAffinity::BareJid)
                 .with_priority(7)
                 .with_feature("http://jabber.org/protocol/commands")
-                .with_identity(DiscoIdentity::new("automation", "command-list", Some("Admin"))),
+                .with_identity(DiscoIdentity::new(
+                    "automation",
+                    "command-list",
+                    Some("Admin"),
+                )),
         ];
 
-        let doc = encode_interests_doc(&strings, INTEREST_NS, InterestMode::Replace, &items)
-            .unwrap();
+        let doc =
+            encode_interests_doc(&strings, INTEREST_NS, InterestMode::Replace, &items).unwrap();
         let ns = ProtocolNamespaces::default();
 
         // XML round-trip
@@ -828,8 +846,8 @@ mod tests {
         assert_eq!(decoded, items);
 
         // EXI round-trip
-        let mut writer = Writer::new(Vec::new(), WriterConfig::new(Options::default(), &grammars))
-            .unwrap();
+        let mut writer =
+            Writer::new(Vec::new(), WriterConfig::new(Options::default(), &grammars)).unwrap();
         doc.write(&mut writer).unwrap();
         let exi_bytes = writer.into_sink();
         let mut reader: Reader<'_> = Reader::new(ReaderConfig::new(&grammars)).unwrap();

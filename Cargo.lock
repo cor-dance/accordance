@@ -225,8 +225,6 @@ dependencies = [
 [[package]]
 name = "exege"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f45fce741efec911cecc4e8044d7ed286b503e01b373cfadfec99dccd867efcf"
 dependencies = [
  "exi",
  "unicode-normalization",
@@ -235,8 +233,6 @@ dependencies = [
 [[package]]
 name = "exi"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2273ae3f49e3066ca352fd7653458d5f5350109baaccac0d0fed69c5b15a324"
 dependencies = [
  "flate2",
  "hashbrown",

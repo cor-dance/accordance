@@ -13,9 +13,8 @@ use exege::xdm::Sequence;
 use exege::xpath::{DynamicContext, StaticContext};
 use exi::dom::{Document, NodeId};
 use exi::grammar::Grammars;
-use exi::header::{Sniff, sniff};
 use exi::strings::GlobalStrings;
-use exi::{Name, Options, Reader, ReaderConfig, Writer, WriterConfig};
+use exi::{Event, Name, Options, Reader, ReaderConfig, Step};
 
 use crate::jid::JID;
 use crate::protocol::STANZA_ERROR_NS;
@@ -122,7 +121,9 @@ impl StanzaError {
     /// Parse a [`StanzaError`] from an `<error/>` element in `doc`.
     pub fn from_element(doc: &Document<'_>, err_el: NodeId) -> Self {
         let error_type = doc
-            .attribute(err_el, "type")
+            .attribute_str(err_el, "type")
+            .map(str::to_owned)
+            .or_else(|| doc.attribute(err_el, "type"))
             .unwrap_or_else(|| "cancel".to_owned());
         let mut condition = "undefined-condition".to_owned();
         let mut text = None;
@@ -177,7 +178,10 @@ impl fmt::Display for StanzaCodecError {
             Self::Exi(err) => write!(f, "EXI/XML error: {err}"),
             Self::EmptyDocument => f.write_str("document has no root element"),
             Self::NotAStanza(name) => {
-                write!(f, "document root must be iq, message, or presence; got {name:?}")
+                write!(
+                    f,
+                    "document root must be iq, message, or presence; got {name:?}"
+                )
             }
         }
     }
@@ -191,7 +195,127 @@ impl From<exi::Error> for StanzaCodecError {
     }
 }
 
+/// Envelope metadata extracted from an EXI stanza without materializing a DOM.
+///
+/// ```
+/// use accordance::{Stanza, peek_exi_envelope};
+/// use exi::Options;
+/// use exi::grammar::GrammarSet;
+/// use exi::strings::{GlobalConfig, GlobalStrings};
+///
+/// let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+/// let set = GrammarSet::schemaless();
+/// let grammars = set.attach(&strings).unwrap();
+/// let iq = Stanza::iq_get(
+///     &strings,
+///     Some("example.com"),
+///     Some("alice@example.com"),
+///     Some("1"),
+///     Some(("urn:xmpp:ping", "ping")),
+/// ).unwrap();
+/// let bytes = iq.to_exi(&grammars, Options::default()).unwrap();
+/// let env = peek_exi_envelope(&bytes, &grammars).unwrap();
+/// assert_eq!(env.payload_name.as_deref(), Some("{urn:xmpp:ping}ping"));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvelopePeek {
+    pub kind: StanzaKind,
+    pub stanza_type: Option<String>,
+    pub to: Option<String>,
+    pub from: Option<String>,
+    pub id: Option<String>,
+    pub payload_name: Option<String>,
+}
+
+/// Stream-read an EXI stanza's root envelope and first payload element QName
+/// via [`exi::Reader`] without constructing an [`exi::dom::Document`].
+///
+/// Enables raw-EXI byte passthrough for routes that have no XPath guard.
+pub fn peek_exi_envelope(
+    data: &[u8],
+    grammars: &Grammars<'_>,
+) -> Result<EnvelopePeek, StanzaCodecError> {
+    let mut reader: Reader<'_> = Reader::new(ReaderConfig::new(grammars))?;
+    reader.feed(data);
+    reader.end_input();
+
+    let mut kind: Option<StanzaKind> = None;
+    let mut stanza_type = None;
+    let mut to = None;
+    let mut from = None;
+    let mut id = None;
+    let mut payload_name = None;
+
+    loop {
+        match reader.next()? {
+            Step::Event(Event::StartElement(name), _) => {
+                if kind.is_none() {
+                    let local = name.local_name();
+                    kind = Some(
+                        StanzaKind::parse(local)
+                            .ok_or_else(|| StanzaCodecError::NotAStanza(local.to_owned()))?,
+                    );
+                } else {
+                    payload_name = Some(format_clark_name(&name));
+                    break;
+                }
+            }
+            Step::Event(Event::Attribute(name, val), _) if kind.is_some() => {
+                if name.uri().is_empty() {
+                    let mut lexical_buf = [0u8; 128];
+                    let mut as_text = || {
+                        val.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| val.write_lexical(&mut lexical_buf).ok().map(str::to_owned))
+                    };
+                    match name.local_name() {
+                        "type" => stanza_type = as_text(),
+                        "to" => to = as_text(),
+                        "from" => from = as_text(),
+                        "id" => id = as_text(),
+                        _ => {}
+                    }
+                }
+            }
+            Step::Event(Event::EndElement(_), _) | Step::Event(Event::EndDocument, _) => {
+                if kind.is_some() {
+                    break;
+                }
+            }
+            Step::NeedInput | Step::End => break,
+            Step::Event(_, _) => {}
+        }
+    }
+
+    let kind = kind.ok_or(StanzaCodecError::EmptyDocument)?;
+    Ok(EnvelopePeek {
+        kind,
+        stanza_type,
+        to,
+        from,
+        id,
+        payload_name,
+    })
+}
+
 /// A single XMPP stanza backed directly by an [`exi::dom::Document`].
+///
+/// ```
+/// use accordance::{Stanza, StanzaKind};
+/// use exi::strings::{GlobalConfig, GlobalStrings};
+///
+/// let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+/// let iq = Stanza::iq_get(
+///     &strings,
+///     Some("example.com"),
+///     Some("alice@example.com"),
+///     Some("42"),
+///     Some(("urn:xmpp:ping", "ping")),
+/// ).unwrap();
+/// assert_eq!(iq.kind(), StanzaKind::Iq);
+/// assert_eq!(iq.id(), Some("42"));
+/// assert_eq!(iq.payload_name().as_deref(), Some("{urn:xmpp:ping}ping"));
+/// ```
 pub struct Stanza<'g> {
     doc: Document<'g>,
     root: NodeId,
@@ -232,23 +356,18 @@ impl<'g> Stanza<'g> {
         data: &[u8],
         grammars: &Grammars<'g>,
     ) -> Result<Self, StanzaCodecError> {
-        let mut reader: Reader<'_> = Reader::new(ReaderConfig::new(grammars))?;
-        reader.feed(data);
-        reader.end_input();
-        let doc = Document::read(strings, &mut reader)?;
+        let doc = Document::parse_exi(strings, data, grammars)?;
         Self::from_document(doc)
     }
 
-    /// Decode either EXI or UTF-8 XML bytes automatically using [`exi::header::sniff`].
+    /// Decode either EXI or UTF-8 XML bytes automatically using [`Document::parse_wire`].
     pub fn from_wire(
         strings: &'g GlobalStrings,
         data: &[u8],
         grammars: &Grammars<'g>,
     ) -> Result<Self, StanzaCodecError> {
-        match sniff(data) {
-            Sniff::Exi { .. } => Self::from_exi(strings, data, grammars),
-            Sniff::NotExi | Sniff::NeedMoreData => Self::from_xml(strings, data),
-        }
+        let doc = Document::parse_wire(strings, data, grammars)?;
+        Self::from_document(doc)
     }
 
     /// Serialize this stanza as XML text (without an XML declaration).
@@ -262,21 +381,13 @@ impl<'g> Stanza<'g> {
         grammars: &Grammars<'g>,
         opts: Options,
     ) -> Result<Vec<u8>, StanzaCodecError> {
-        let mut writer = Writer::new(Vec::new(), WriterConfig::new(opts, grammars))?;
-        self.doc.write(&mut writer)?;
-        Ok(writer.into_sink())
+        Ok(self.doc.to_exi(grammars, opts)?)
     }
 
     /// Deep-clone this stanza into a new independent `Document<'g>`.
-    pub fn try_clone(&self, strings: &'g GlobalStrings) -> Result<Stanza<'g>, StanzaCodecError> {
-        let mut new_doc = Document::new(strings);
-        let new_root = new_doc.import(&self.doc, self.root, true)?;
-        new_doc.set_root(new_root)?;
-        Ok(Stanza {
-            doc: new_doc,
-            root: new_root,
-            kind: self.kind,
-        })
+    pub fn try_clone(&self) -> Result<Stanza<'g>, StanzaCodecError> {
+        let new_doc = self.doc.try_clone()?;
+        Self::from_document(new_doc)
     }
 
     /// Borrow the underlying [`Document`].
@@ -304,8 +415,13 @@ impl<'g> Stanza<'g> {
         self.kind
     }
 
-    /// Read a root element attribute as a string.
-    pub fn attr(&self, name: &str) -> Option<String> {
+    /// Borrow a string root element attribute without allocating.
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.doc.attribute_str(self.root, name)
+    }
+
+    /// Read a root element attribute as an owned `String` (handles typed values too).
+    pub fn attr_string(&self, name: &str) -> Option<String> {
         self.doc.attribute(self.root, name)
     }
 
@@ -322,8 +438,8 @@ impl<'g> Stanza<'g> {
         Ok(())
     }
 
-    /// The `id` attribute.
-    pub fn id(&self) -> Option<String> {
+    /// The `id` attribute (zero-allocation borrow).
+    pub fn id(&self) -> Option<&str> {
         self.attr("id")
     }
 
@@ -332,8 +448,8 @@ impl<'g> Stanza<'g> {
         self.set_attr("id", value)
     }
 
-    /// The `type` attribute.
-    pub fn stanza_type(&self) -> Option<String> {
+    /// The `type` attribute (zero-allocation borrow).
+    pub fn stanza_type(&self) -> Option<&str> {
         self.attr("type")
     }
 
@@ -342,14 +458,14 @@ impl<'g> Stanza<'g> {
         self.set_attr("type", value)
     }
 
-    /// Raw `to` attribute string.
-    pub fn to_raw(&self) -> Option<String> {
+    /// Raw `to` attribute string (zero-allocation borrow).
+    pub fn to_raw(&self) -> Option<&str> {
         self.attr("to")
     }
 
     /// Parsed `to` [`JID`], if present and valid.
     pub fn to(&self) -> Option<JID> {
-        self.to_raw().and_then(|s| JID::parse(&s).ok())
+        self.to_raw().and_then(|s| JID::parse(s).ok())
     }
 
     /// Set or remove the `to` attribute.
@@ -358,14 +474,14 @@ impl<'g> Stanza<'g> {
         self.set_attr("to", s.as_deref())
     }
 
-    /// Raw `from` attribute string.
-    pub fn from_raw(&self) -> Option<String> {
+    /// Raw `from` attribute string (zero-allocation borrow).
+    pub fn from_raw(&self) -> Option<&str> {
         self.attr("from")
     }
 
     /// Parsed `from` [`JID`], if present and valid.
     pub fn from(&self) -> Option<JID> {
-        self.from_raw().and_then(|s| JID::parse(&s).ok())
+        self.from_raw().and_then(|s| JID::parse(s).ok())
     }
 
     /// Set or remove the `from` attribute.
@@ -400,19 +516,17 @@ impl<'g> Stanza<'g> {
 
     /// Whether this stanza is an IQ `get` or `set` request.
     pub fn is_iq_request(&self) -> bool {
-        self.kind == StanzaKind::Iq
-            && matches!(self.stanza_type().as_deref(), Some("get") | Some("set"))
+        self.kind == StanzaKind::Iq && matches!(self.stanza_type(), Some("get" | "set"))
     }
 
     /// Whether this stanza is an IQ `result` or `error` reply.
     pub fn is_iq_reply(&self) -> bool {
-        self.kind == StanzaKind::Iq
-            && matches!(self.stanza_type().as_deref(), Some("result") | Some("error"))
+        self.kind == StanzaKind::Iq && matches!(self.stanza_type(), Some("result" | "error"))
     }
 
     /// Whether `type == "error"`.
     pub fn is_error(&self) -> bool {
-        self.stanza_type().as_deref() == Some("error")
+        self.stanza_type() == Some("error")
     }
 
     /// Parse the `<error/>` child into a [`StanzaError`] if `type == "error"`.
@@ -422,7 +536,10 @@ impl<'g> Stanza<'g> {
         }
         for child in self.doc.children(self.root) {
             if self.doc.kind(child) == exi::dom::NodeKind::Element
-                && self.doc.name(child).is_some_and(|n| n.local_name() == "error")
+                && self
+                    .doc
+                    .name(child)
+                    .is_some_and(|n| n.local_name() == "error")
             {
                 return Some(StanzaError::from_element(&self.doc, child));
             }
@@ -431,11 +548,7 @@ impl<'g> Stanza<'g> {
     }
 
     /// Evaluate an XPath 4.0 expression against this stanza using `exege`.
-    pub fn xpath(
-        &self,
-        expr: &str,
-        namespaces: &[(&str, &str)],
-    ) -> Result<Sequence, exege::Error> {
+    pub fn xpath(&self, expr: &str, namespaces: &[(&str, &str)]) -> Result<Sequence, exege::Error> {
         let mut sc = StaticContext::new();
         for (prefix, uri) in namespaces {
             sc.bind_namespace(prefix, uri);
@@ -456,13 +569,13 @@ impl<'g> Stanza<'g> {
         doc.set_root(root)?;
         doc.set_attribute(root, "type", "error")?;
         if let Some(id) = self.id() {
-            doc.set_attribute(root, "id", &id)?;
+            doc.set_attribute(root, "id", id)?;
         }
         if let Some(frm) = self.from_raw() {
-            doc.set_attribute(root, "to", &frm)?;
+            doc.set_attribute(root, "to", frm)?;
         }
         if let Some(to) = self.to_raw() {
-            doc.set_attribute(root, "from", &to)?;
+            doc.set_attribute(root, "from", to)?;
         }
         let err_el = error.to_element(&mut doc)?;
         doc.append_child(root, err_el)?;
@@ -483,13 +596,13 @@ impl<'g> Stanza<'g> {
         doc.set_root(root)?;
         doc.set_attribute(root, "type", "result")?;
         if let Some(id) = self.id() {
-            doc.set_attribute(root, "id", &id)?;
+            doc.set_attribute(root, "id", id)?;
         }
         if let Some(frm) = self.from_raw() {
-            doc.set_attribute(root, "to", &frm)?;
+            doc.set_attribute(root, "to", frm)?;
         }
         if let Some(to) = self.to_raw() {
-            doc.set_attribute(root, "from", &to)?;
+            doc.set_attribute(root, "from", to)?;
         }
         Ok(Stanza {
             doc,
@@ -510,7 +623,6 @@ impl<'g> Stanza<'g> {
         let mut doc = Document::new(strings);
         let root = doc.new_element("iq")?;
         doc.set_root(root)?;
-        doc.set_attribute(root, "type", iq_type)?;
         let generated_id;
         let id_val = match id {
             Some(explicit) => explicit,
@@ -519,7 +631,7 @@ impl<'g> Stanza<'g> {
                 &generated_id
             }
         };
-        doc.set_attribute(root, "id", id_val)?;
+        doc.set_attributes(root, &[("type", iq_type), ("id", id_val)])?;
         if let Some(to) = to {
             doc.set_attribute(root, "to", to)?;
         }
@@ -650,7 +762,7 @@ mod tests {
     use exi::strings::GlobalConfig;
 
     #[test]
-    fn xml_and_exi_round_trip() {
+    fn xml_and_exi_round_trip_and_envelope_peek() {
         let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
         let set = GrammarSet::schemaless();
         let grammars = set.attach(&strings).unwrap();
@@ -664,8 +776,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(iq.kind(), StanzaKind::Iq);
-        assert_eq!(iq.stanza_type().as_deref(), Some("get"));
-        assert_eq!(iq.id().as_deref(), Some("42"));
+        assert_eq!(iq.stanza_type(), Some("get"));
+        assert_eq!(iq.id(), Some("42"));
         assert_eq!(iq.payload_name().as_deref(), Some("{urn:xmpp:ping}ping"));
         assert_eq!(iq.payload_ns().as_deref(), Some("urn:xmpp:ping"));
         assert!(iq.is_iq_request());
@@ -673,11 +785,22 @@ mod tests {
 
         let xml = iq.to_xml().unwrap();
         let from_xml = Stanza::from_wire(&strings, xml.as_bytes(), &grammars).unwrap();
-        assert_eq!(from_xml.payload_name().as_deref(), Some("{urn:xmpp:ping}ping"));
+        assert_eq!(
+            from_xml.payload_name().as_deref(),
+            Some("{urn:xmpp:ping}ping")
+        );
 
         let exi_bytes = iq.to_exi(&grammars, Options::default()).unwrap();
+        let peek = peek_exi_envelope(&exi_bytes, &grammars).unwrap();
+        assert_eq!(peek.kind, StanzaKind::Iq);
+        assert_eq!(peek.stanza_type.as_deref(), Some("get"));
+        assert_eq!(peek.to.as_deref(), Some("example.com"));
+        assert_eq!(peek.from.as_deref(), Some("alice@example.com"));
+        assert_eq!(peek.id.as_deref(), Some("42"));
+        assert_eq!(peek.payload_name.as_deref(), Some("{urn:xmpp:ping}ping"));
+
         let from_exi = Stanza::from_wire(&strings, &exi_bytes, &grammars).unwrap();
-        assert_eq!(from_exi.id().as_deref(), Some("42"));
+        assert_eq!(from_exi.id(), Some("42"));
         assert_eq!(from_exi.to(), Some(JID::parse("example.com").unwrap()));
         assert_eq!(
             from_exi.payload_name().as_deref(),
@@ -712,13 +835,13 @@ mod tests {
         assert!(!seq.is_empty());
 
         let res = req.make_iq_result(&strings).unwrap();
-        assert_eq!(res.stanza_type().as_deref(), Some("result"));
-        assert_eq!(res.id().as_deref(), Some("99"));
+        assert_eq!(res.stanza_type(), Some("result"));
+        assert_eq!(res.id(), Some("99"));
 
-        let mut cloned = req.try_clone(&strings).unwrap();
+        let mut cloned = req.try_clone().unwrap();
         cloned.set_attr("id", Some("100")).unwrap();
-        assert_eq!(req.id().as_deref(), Some("99"));
-        assert_eq!(cloned.id().as_deref(), Some("100"));
+        assert_eq!(req.id(), Some("99"));
+        assert_eq!(cloned.id(), Some("100"));
     }
 
     #[test]

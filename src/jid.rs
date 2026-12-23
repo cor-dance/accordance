@@ -29,6 +29,13 @@ impl std::error::Error for JidError {}
 /// - `local` is lowercased.
 /// - `domain` has trailing `.` stripped and is lowercased.
 /// - `resource` preserves case.
+///
+/// ```
+/// use accordance::JID;
+/// let jid = JID::parse("Alice@Example.COM./Mobile").unwrap();
+/// assert_eq!(jid.full(), "alice@example.com/Mobile");
+/// assert!(jid.matches("*.example.com"));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JID {
     local: Option<String>,

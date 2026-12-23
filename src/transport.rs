@@ -5,6 +5,7 @@
 //! TLS 1.3 mutual TLS (`rustls`), SAN-based ACL enforcement, and async
 //! router server/client transport.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
@@ -13,13 +14,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::cell::RefCell;
 
 use exi::dom::Document;
-use exi::grammar::Grammars;
+use exi::grammar::{GrammarRegistry, Grammars};
 use exi::header::{Sniff, sniff};
 use exi::strings::{GlobalConfig, GlobalStrings};
-use exi::{Reader, ReaderConfig, Writer, WriterConfig};
+use exi::{Limits, Writer, WriterConfig};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig as RustlsServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -175,23 +175,38 @@ pub enum WireMessage<'g> {
     Stanza(Stanza<'g>),
 }
 
-/// Decode a raw XML or EXI frame into a [`WireMessage`].
+/// Decode a raw XML or EXI frame into a [`WireMessage`] using `grammars`.
 pub fn decode_wire_message<'g>(
     strings: &'g GlobalStrings,
     frame: &[u8],
     grammars: &Grammars<'g>,
     namespaces: &ProtocolNamespaces,
 ) -> Result<WireMessage<'g>, TransportError> {
+    let doc = Document::parse_wire(strings, frame, grammars)?;
+    decode_wire_doc(doc, namespaces)
+}
+
+/// Decode a raw XML or EXI frame, resolving EXI `schemaId` through `registry`.
+pub fn decode_wire_message_with_registry<'g>(
+    strings: &'g GlobalStrings,
+    frame: &[u8],
+    registry: &GrammarRegistry<'g>,
+    namespaces: &ProtocolNamespaces,
+) -> Result<WireMessage<'g>, TransportError> {
     let doc = match sniff(frame) {
         Sniff::Exi { .. } => {
-            let mut reader: Reader<'_> = Reader::new(ReaderConfig::new(grammars))?;
-            reader.feed(frame);
-            reader.end_input();
-            Document::read(strings, &mut reader)?
+            let grammars = registry.grammars_for_stream(frame, &Limits::default())?;
+            Document::parse_exi(strings, frame, grammars)?
         }
         Sniff::NotExi | Sniff::NeedMoreData => Document::parse_xml(strings, frame)?,
     };
+    decode_wire_doc(doc, namespaces)
+}
 
+fn decode_wire_doc<'g>(
+    doc: Document<'g>,
+    namespaces: &ProtocolNamespaces,
+) -> Result<WireMessage<'g>, TransportError> {
     let root = doc
         .root()
         .ok_or_else(|| TransportError::Protocol("empty document frame".to_owned()))?;
@@ -203,9 +218,9 @@ pub fn decode_wire_message<'g>(
 
     if local == "open" && namespaces.is_framing_ns(uri) {
         return Ok(WireMessage::Open {
-            to: doc.attribute(root, "to"),
-            from: doc.attribute(root, "from"),
-            version: doc.attribute(root, "version"),
+            to: doc.attribute_str(root, "to").map(str::to_owned),
+            from: doc.attribute_str(root, "from").map(str::to_owned),
+            version: doc.attribute_str(root, "version").map(str::to_owned),
         });
     }
     if local == "close" && namespaces.is_framing_ns(uri) {
@@ -217,11 +232,13 @@ pub fn decode_wire_message<'g>(
         return Ok(WireMessage::Interests { mode, interests });
     }
     if local == "error" {
-        return Ok(WireMessage::ControlError(StanzaError::from_element(&doc, root)));
+        return Ok(WireMessage::ControlError(StanzaError::from_element(
+            &doc, root,
+        )));
     }
     if StanzaKind::parse(local).is_some() {
-        let stanza = Stanza::from_document(doc)
-            .map_err(|err| TransportError::Protocol(err.to_string()))?;
+        let stanza =
+            Stanza::from_document(doc).map_err(|err| TransportError::Protocol(err.to_string()))?;
         return Ok(WireMessage::Stanza(stanza));
     }
 
@@ -347,22 +364,24 @@ impl TlsMaterial {
 }
 
 fn load_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, TransportError> {
-    let file = File::open(path).map_err(|e| {
-        TransportError::Tls(format!("failed to open cert {}: {e}", path.display()))
-    })?;
+    let file = File::open(path)
+        .map_err(|e| TransportError::Tls(format!("failed to open cert {}: {e}", path.display())))?;
     let mut reader = BufReader::new(file);
     rustls_pki_types::pem::PemObject::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<CertificateDer<'static>>, _>>()
-        .map_err(|e| TransportError::Tls(format!("failed to parse PEM certs {}: {e}", path.display())))
+        .map_err(|e| {
+            TransportError::Tls(format!("failed to parse PEM certs {}: {e}", path.display()))
+        })
 }
 
 fn load_pem_key(path: &Path) -> Result<PrivateKeyDer<'static>, TransportError> {
-    let file = File::open(path).map_err(|e| {
-        TransportError::Tls(format!("failed to open key {}: {e}", path.display()))
-    })?;
+    let file = File::open(path)
+        .map_err(|e| TransportError::Tls(format!("failed to open key {}: {e}", path.display())))?;
     let mut reader = BufReader::new(file);
     <PrivateKeyDer<'static> as rustls_pki_types::pem::PemObject>::from_pem_reader(&mut reader)
-        .map_err(|e| TransportError::Tls(format!("failed to parse PEM key {}: {e}", path.display())))
+        .map_err(|e| {
+            TransportError::Tls(format!("failed to parse PEM key {}: {e}", path.display()))
+        })
 }
 
 fn build_root_store(ca_certs: &[CertificateDer<'static>]) -> Result<RootCertStore, TransportError> {
@@ -377,7 +396,9 @@ fn build_root_store(ca_certs: &[CertificateDer<'static>]) -> Result<RootCertStor
 
 /// Build a TLS 1.3 mutual-TLS server config requiring client certificates signed by `ca_certs`.
 #[allow(deprecated)]
-pub fn build_server_config(material: &TlsMaterial) -> Result<Arc<RustlsServerConfig>, TransportError> {
+pub fn build_server_config(
+    material: &TlsMaterial,
+) -> Result<Arc<RustlsServerConfig>, TransportError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let roots = Arc::new(build_root_store(&material.ca_certs)?);
     let verifier = WebPkiClientVerifier::builder_with_provider(roots, Arc::clone(&provider))
@@ -590,6 +611,20 @@ fn payload_pattern_allows(allowed: &str, requested: &str) -> bool {
 }
 
 /// Authorization policy enforcing which SANs may declare which interests.
+///
+/// ```
+/// use accordance::{AclPolicy, AclRule, Interest, InterestRole};
+/// let policy = AclPolicy::from_rules(vec![AclRule {
+///     san: "DNS:ping.internal".to_owned(),
+///     to_patterns: vec!["*.example.com".to_owned()],
+///     payload_patterns: vec!["{urn:xmpp:ping}*".to_owned()],
+///     roles: vec![InterestRole::Handler],
+/// }]);
+/// let interest = Interest::default()
+///     .with_to("example.com")
+///     .with_payload("{urn:xmpp:ping}ping");
+/// assert!(policy.authorize(&["DNS:ping.internal".to_owned()], &interest).is_ok());
+/// ```
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AclPolicy {
@@ -617,13 +652,18 @@ impl AclPolicy {
     }
 
     /// Verify that a peer presenting `peer_sans` is authorized to declare `interest`.
-    pub fn authorize(&self, peer_sans: &[String], interest: &Interest) -> Result<(), TransportError> {
+    pub fn authorize(
+        &self,
+        peer_sans: &[String],
+        interest: &Interest,
+    ) -> Result<(), TransportError> {
         if self.allow_all {
             return Ok(());
         }
-        let allowed = self.rules.iter().any(|rule| {
-            peer_sans.iter().any(|s| s == &rule.san) && rule.allows(interest)
-        });
+        let allowed = self
+            .rules
+            .iter()
+            .any(|rule| peer_sans.iter().any(|s| s == &rule.san) && rule.allows(interest));
         if allowed {
             Ok(())
         } else {
@@ -694,6 +734,8 @@ enum ServerEvent {
     UpstreamDisconnected,
 }
 
+type IqOriginMap = Rc<RefCell<HashMap<String, VecDeque<Option<u64>>>>>;
+
 struct PeerState {
     owner: OwnerId,
     sans: Vec<String>,
@@ -754,10 +796,9 @@ impl RouterServer {
             if let Some(connector) = tls_connector {
                 let server_name = ServerName::try_from(sni)
                     .map_err(|e| TransportError::Tls(format!("invalid upstream SNI: {e}")))?;
-                let tls_stream = connector
-                    .connect(server_name, stream)
-                    .await
-                    .map_err(|e| TransportError::Tls(format!("upstream TLS handshake failed: {e}")))?;
+                let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
+                    TransportError::Tls(format!("upstream TLS handshake failed: {e}"))
+                })?;
                 let _ = ev_tx_up.send(ServerEvent::UpstreamConnected { tx: out_tx });
                 tokio::spawn(pump_upstream(tls_stream, framing, out_rx, ev_tx_up));
             } else {
@@ -811,16 +852,13 @@ impl RouterServer {
 
         // Core single-threaded router loop owning `GlobalStrings`.
         let strings = GlobalStrings::new(GlobalConfig::new())?;
-        let grammars = self
-            .config
-            .exi_codec
-            .grammars
-            .attach(&strings)?;
+        let attached = self.config.exi_codec.attach_all(&strings)?;
+        let registry = attached.registry();
+        let grammars = &attached.default;
         let router = Router::new(&strings, &self.config.domain);
         let peers: Rc<RefCell<HashMap<u64, PeerState>>> = Rc::new(RefCell::new(HashMap::new()));
         // Tracks origin peer for in-flight IQ requests: (iq_id) -> queue of peer_ids (None = upstream).
-        let iq_origins: Rc<RefCell<HashMap<String, VecDeque<Option<u64>>>>> =
-            Rc::new(RefCell::new(HashMap::new()));
+        let iq_origins: IqOriginMap = Rc::new(RefCell::new(HashMap::new()));
         let upstream_tx: Rc<RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>> =
             Rc::new(RefCell::new(None));
 
@@ -856,7 +894,8 @@ impl RouterServer {
                         ServerEvent::PeerFrame { peer_id, frame } => {
                             handle_peer_frame(
                                 &strings,
-                                &grammars,
+                                &registry,
+                                grammars,
                                 namespaces,
                                 exi_cfg,
                                 encoding,
@@ -877,7 +916,7 @@ impl RouterServer {
                                 &self.config.domain,
                                 Some(&self.config.domain),
                                 encoding,
-                                &grammars,
+                                grammars,
                                 exi_cfg,
                             ) {
                                 let _ = tx.send(open_bytes);
@@ -938,7 +977,8 @@ impl RouterServer {
                         ServerEvent::UpstreamFrame { frame } => {
                             handle_upstream_frame(
                                 &strings,
-                                &grammars,
+                                &registry,
+                                grammars,
                                 namespaces,
                                 exi_cfg,
                                 encoding,
@@ -962,6 +1002,7 @@ impl RouterServer {
 #[allow(clippy::too_many_arguments)]
 async fn handle_peer_frame<'g>(
     strings: &'g GlobalStrings,
+    registry: &GrammarRegistry<'g>,
     grammars: &Grammars<'g>,
     namespaces: &ProtocolNamespaces,
     exi_cfg: &ExiCodecConfig,
@@ -969,12 +1010,12 @@ async fn handle_peer_frame<'g>(
     acl: &AclPolicy,
     router: &Router<'g>,
     peers: &Rc<RefCell<HashMap<u64, PeerState>>>,
-    iq_origins: &Rc<RefCell<HashMap<String, VecDeque<Option<u64>>>>>,
+    iq_origins: &IqOriginMap,
     upstream_tx: &Rc<RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     peer_id: u64,
     frame: &[u8],
 ) {
-    let msg = match decode_wire_message(strings, frame, grammars, namespaces) {
+    let msg = match decode_wire_message_with_registry(strings, frame, registry, namespaces) {
         Ok(m) => m,
         Err(err) => {
             tracing::warn!(peer_id, error = %err, "malformed wire frame");
@@ -1105,7 +1146,7 @@ async fn handle_peer_frame<'g>(
             {
                 let origin = iq_origins
                     .borrow_mut()
-                    .get_mut(&id)
+                    .get_mut(id)
                     .and_then(|q| q.pop_front());
                 if let Some(Some(origin_peer)) = origin {
                     if let Ok(bytes) = encode_doc(stanza.document(), encoding, grammars, exi_cfg)
@@ -1113,7 +1154,7 @@ async fn handle_peer_frame<'g>(
                     {
                         let _ = peer.tx.send(bytes);
                     }
-                    cleanup_origin_entry(iq_origins, &id);
+                    cleanup_origin_entry(iq_origins, id);
                     return;
                 }
                 if origin == Some(None) {
@@ -1122,13 +1163,14 @@ async fn handle_peer_frame<'g>(
                     {
                         let _ = tx.send(bytes);
                     }
-                    cleanup_origin_entry(iq_origins, &id);
+                    cleanup_origin_entry(iq_origins, id);
                     return;
                 }
             }
 
             let tracked_iq_id = if stanza.is_iq_request() {
                 if let Some(id) = stanza.id() {
+                    let id = id.to_owned();
                     iq_origins
                         .borrow_mut()
                         .entry(id.clone())
@@ -1170,17 +1212,18 @@ async fn handle_peer_frame<'g>(
 #[allow(clippy::too_many_arguments)]
 async fn handle_upstream_frame<'g>(
     strings: &'g GlobalStrings,
+    registry: &GrammarRegistry<'g>,
     grammars: &Grammars<'g>,
     namespaces: &ProtocolNamespaces,
     exi_cfg: &ExiCodecConfig,
     encoding: WireEncoding,
     router: &Router<'g>,
     peers: &Rc<RefCell<HashMap<u64, PeerState>>>,
-    iq_origins: &Rc<RefCell<HashMap<String, VecDeque<Option<u64>>>>>,
+    iq_origins: &IqOriginMap,
     upstream_tx: &Rc<RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     frame: &[u8],
 ) {
-    let msg = match decode_wire_message(strings, frame, grammars, namespaces) {
+    let msg = match decode_wire_message_with_registry(strings, frame, registry, namespaces) {
         Ok(m) => m,
         Err(err) => {
             tracing::warn!(error = %err, "malformed frame from upstream");
@@ -1203,7 +1246,7 @@ async fn handle_upstream_frame<'g>(
             {
                 let origin = iq_origins
                     .borrow_mut()
-                    .get_mut(&id)
+                    .get_mut(id)
                     .and_then(|q| q.pop_front());
                 if let Some(Some(origin_peer)) = origin {
                     if let Ok(bytes) = encode_doc(stanza.document(), encoding, grammars, exi_cfg)
@@ -1211,13 +1254,14 @@ async fn handle_upstream_frame<'g>(
                     {
                         let _ = peer.tx.send(bytes);
                     }
-                    cleanup_origin_entry(iq_origins, &id);
+                    cleanup_origin_entry(iq_origins, id);
                     return;
                 }
             }
 
             let tracked_iq_id = if stanza.is_iq_request() {
                 if let Some(id) = stanza.id() {
+                    let id = id.to_owned();
                     iq_origins
                         .borrow_mut()
                         .entry(id.clone())
@@ -1252,22 +1296,18 @@ async fn handle_upstream_frame<'g>(
 }
 
 #[inline]
-fn stanza_strings_hint<'g>(s: &'g GlobalStrings) -> &'g GlobalStrings {
+fn stanza_strings_hint(s: &GlobalStrings) -> &GlobalStrings {
     s
 }
 
-fn cleanup_origin_entry(map: &Rc<RefCell<HashMap<String, VecDeque<Option<u64>>>>>, id: &str) {
+fn cleanup_origin_entry(map: &IqOriginMap, id: &str) {
     let mut m = map.borrow_mut();
     if m.get(id).is_some_and(VecDeque::is_empty) {
         m.remove(id);
     }
 }
 
-fn remove_specific_origin(
-    map: &Rc<RefCell<HashMap<String, VecDeque<Option<u64>>>>>,
-    id: &str,
-    target: Option<u64>,
-) {
+fn remove_specific_origin(map: &IqOriginMap, id: &str, target: Option<u64>) {
     let mut m = map.borrow_mut();
     if let Some(q) = m.get_mut(id) {
         if let Some(pos) = q.iter().position(|x| *x == target) {
@@ -1317,7 +1357,10 @@ async fn pump_peer<S>(
     loop {
         match framing.read_frame(&mut reader).await {
             Ok(Some(frame)) => {
-                if ev_tx.send(ServerEvent::PeerFrame { peer_id, frame }).is_err() {
+                if ev_tx
+                    .send(ServerEvent::PeerFrame { peer_id, frame })
+                    .is_err()
+                {
                     break;
                 }
             }

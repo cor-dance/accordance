@@ -96,7 +96,9 @@ async fn run_wire_ping_flow(
     let mut svc = PeerClient::connect_tcp(addr, encoding, namespaces.clone(), exi_cfg.clone())
         .await
         .unwrap();
-    svc.open("example.com", Some("ping.internal")).await.unwrap();
+    svc.open("example.com", Some("ping.internal"))
+        .await
+        .unwrap();
     let open_ack = svc.recv_raw().await.unwrap().unwrap();
     {
         let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
@@ -123,7 +125,10 @@ async fn run_wire_ping_flow(
     let mut client = PeerClient::connect_tcp(addr, encoding, namespaces.clone(), exi_cfg.clone())
         .await
         .unwrap();
-    client.open("example.com", Some("alice@example.com")).await.unwrap();
+    client
+        .open("example.com", Some("alice@example.com"))
+        .await
+        .unwrap();
     let _ = client.recv_raw().await.unwrap().unwrap();
 
     // Send ping IQ from client -> routed to svc.
@@ -144,7 +149,7 @@ async fn run_wire_ping_flow(
         let g = exi_cfg.grammars.attach(&strings).unwrap();
         match decode_wire_message(&strings, &req_frame, &g, &namespaces).unwrap() {
             WireMessage::Stanza(stz) => {
-                assert_eq!(stz.id().as_deref(), Some("p-1"));
+                assert_eq!(stz.id(), Some("p-1"));
                 assert_eq!(stz.payload_name().as_deref(), Some("{urn:xmpp:ping}ping"));
             }
             _ => panic!("expected stanza frame"),
@@ -168,8 +173,8 @@ async fn run_wire_ping_flow(
         let g = exi_cfg.grammars.attach(&strings).unwrap();
         match decode_wire_message(&strings, &reply_frame, &g, &namespaces).unwrap() {
             WireMessage::Stanza(stz) => {
-                assert_eq!(stz.id().as_deref(), Some("p-1"));
-                assert_eq!(stz.stanza_type().as_deref(), Some("result"));
+                assert_eq!(stz.id(), Some("p-1"));
+                assert_eq!(stz.stanza_type(), Some("result"));
             }
             _ => panic!("expected IQ result stanza"),
         }
@@ -197,8 +202,8 @@ async fn run_wire_ping_flow(
         let g = exi_cfg.grammars.attach(&strings).unwrap();
         match decode_wire_message(&strings, &err_frame, &g, &namespaces).unwrap() {
             WireMessage::Stanza(stz) => {
-                assert_eq!(stz.id().as_deref(), Some("p-2"));
-                assert_eq!(stz.stanza_type().as_deref(), Some("error"));
+                assert_eq!(stz.id(), Some("p-2"));
+                assert_eq!(stz.stanza_type(), Some("error"));
                 assert_eq!(stz.error().unwrap().condition, "service-unavailable");
             }
             _ => panic!("expected service-unavailable error stanza"),
@@ -238,7 +243,8 @@ fn tcp_exi_ping_and_withdraw() {
 #[test]
 fn configurable_namespaces_are_stack_neutral() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let custom_ns = ProtocolNamespaces::with_uris("urn:example:framing:1", "urn:example:interest:1");
+    let custom_ns =
+        ProtocolNamespaces::with_uris("urn:example:framing:1", "urn:example:interest:1");
     let mut cfg = ServerConfig::plain_tcp("example.com", "127.0.0.1:0".parse().unwrap());
     cfg.namespaces = custom_ns.clone();
     let (addr, shutdown, handle) = spawn_server(cfg);
@@ -424,7 +430,7 @@ fn mtls_tls13_and_san_acl_enforcement() {
             let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
             let g = exi_cfg.grammars.attach(&strings).unwrap();
             match decode_wire_message(&strings, &req_frame, &g, &ns).unwrap() {
-                WireMessage::Stanza(stz) => assert_eq!(stz.id().as_deref(), Some("m-1")),
+                WireMessage::Stanza(stz) => assert_eq!(stz.id(), Some("m-1")),
                 _ => panic!("expected ping stanza"),
             }
         }
@@ -443,8 +449,8 @@ fn mtls_tls13_and_san_acl_enforcement() {
             let g = exi_cfg.grammars.attach(&strings).unwrap();
             match decode_wire_message(&strings, &reply_frame, &g, &ns).unwrap() {
                 WireMessage::Stanza(stz) => {
-                    assert_eq!(stz.stanza_type().as_deref(), Some("result"));
-                    assert_eq!(stz.id().as_deref(), Some("m-1"));
+                    assert_eq!(stz.stanza_type(), Some("result"));
+                    assert_eq!(stz.id(), Some("m-1"));
                 }
                 _ => panic!("expected IQ result"),
             }
@@ -506,7 +512,7 @@ fn two_node_wire_router_tree() {
             let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
             let g = exi_cfg.grammars.attach(&strings).unwrap();
             match decode_wire_message(&strings, &req_frame, &g, &ns).unwrap() {
-                WireMessage::Stanza(stz) => assert_eq!(stz.id().as_deref(), Some("tree-1")),
+                WireMessage::Stanza(stz) => assert_eq!(stz.id(), Some("tree-1")),
                 _ => panic!("expected routed ping stanza on leaf service"),
             }
         }
@@ -527,8 +533,8 @@ fn two_node_wire_router_tree() {
             let g = exi_cfg.grammars.attach(&strings).unwrap();
             match decode_wire_message(&strings, &reply_frame, &g, &ns).unwrap() {
                 WireMessage::Stanza(stz) => {
-                    assert_eq!(stz.id().as_deref(), Some("tree-1"));
-                    assert_eq!(stz.stanza_type().as_deref(), Some("result"));
+                    assert_eq!(stz.id(), Some("tree-1"));
+                    assert_eq!(stz.stanza_type(), Some("result"));
                 }
                 _ => panic!("expected correlated IQ result on root client"),
             }

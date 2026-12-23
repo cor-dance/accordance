@@ -8,8 +8,8 @@ description = "Standalone XMPP stanza router implementing a self-developing inte
 repository = "https://github.com/cor-dance/accordance"
 
 [dependencies]
-exi = { version = "0.3.0", features = ["dom", "xml", "exig", "bit-packed", "header-options"] }
-exege = "0.3.0"
+exi = { path = "../exi", features = ["dom", "xml", "exig", "bit-packed", "header-options"] }
+exege = { path = "../exege" }
 blake2 = "0.10"
 tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
