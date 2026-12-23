@@ -1,0 +1,25 @@
+[package]
+name = "accordance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "AGPL-3.0-or-later"
+description = "Standalone XMPP stanza router implementing a self-developing interest tree over exi and exege"
+repository = "https://github.com/cor-dance/accordance"
+
+[dependencies]
+exi = { version = "0.3.0", features = ["dom", "xml", "exig", "bit-packed", "header-options"] }
+exege = "0.3.0"
+blake2 = "0.10"
+tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+x509-parser = "0.16"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+rcgen = "0.13"
