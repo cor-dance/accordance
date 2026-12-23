@@ -2,67 +2,76 @@
 
 Feature requests, ergonomic improvements, and performance gaps identified while building `accordance` on `exi = "0.3.0"` and `exege = "0.3.0"`.
 
-Both crates already unified cleanly to a single `exi` dependency in `cargo tree -i exi` and handled document-per-stanza XML/EXI round-tripping, namespace-aware DOM construction, and XPath 4.0 guard compilation cleanly. The items below are what would unlock multi-threaded scaling, zero-copy fast paths, and tighter ergonomics in `0.4`.
+**Status update (2026-12-23):** The high-ROI 0.4 quick wins are now implemented on `exi` `main` and `exege` `main` (and `exi`'s `.exig` global-attribute & `schemaId ""` support landed earlier in `exi` `5c7b1af`). The remaining items explain what should stay in `accordance` first and why.
 
 ---
 
 ## `exi` 0.4
 
-### 1. Thread-safe `GlobalStrings` (`Sync`) and owned / `Send` `Document`
-- **Current 0.3 behavior**: `GlobalStrings` is `Send` but `!Sync` (uses `UnsafeCell`), and `Document<'g>` borrows `&'g GlobalStrings` and is `!Send + !Sync`.
-- **Impact in `accordance`**: Core routing (`Stanza<'g>`, `InterestIndex`, `Router<'g>`) must run on a single-threaded `tokio::task::LocalSet` while separate async tasks only handle TLS and raw `Vec<u8>` framing. We also cannot move parsed stanzas across worker threads without re-serializing to bytes.
-- **Wish**: A `Sync` / `Arc`-backed string pool option (e.g. feature `sync` or `SharedGlobalStrings`) and an owned `Document` variant (`Document<Arc<SharedStrings>>` or `Send + Sync` handle) so routers can dispatch parsed stanzas across multi-threaded executors (`tokio::spawn`).
+### 1. Thread-safe `GlobalStrings` (`Sync`) and owned / `Send` `Document` — **Deferred (prefer sharded `LocalSet` first)**
+- **Current behavior**: `GlobalStrings` is `Send` but `!Sync` (uses `UnsafeCell`), and `Document<'g>` borrows `&'g GlobalStrings` and is `!Send + !Sync`.
+- **Why deferred & what to do in `accordance`**:
+  - Making `GlobalStrings` `Sync` (sharded `RwLock` or atomics on every string intern/lookup) adds contention and complexity to `exi`'s hottest path — including embedded/`no_std` builds.
+  - Because `exege`'s `CompiledXPath` and `StaticContext` are now `Send + Sync` (see `exege` #1 below), `accordance` can scale across cores with a **thread-per-core / sharded `LocalSet` router**: each worker owns its own `GlobalStrings` and `GrammarRegistry`, shares immutable `Arc<CompiledXPath>` guards and `Arc<GrammarSet>` across workers, and passes raw `Vec<u8>` frames between threads.
+  - Revisit `Sync` `GlobalStrings` only if profiling shows cross-worker document handoff without bytes is a real bottleneck.
 
-### 2. Borrowing attribute accessor (`attribute_str`)
-- **Current 0.3 behavior**: `Document::attribute(&self, el, name) -> Option<String>` always allocates a new `String`.
-- **Impact in `accordance`**: Routing inspects `to`, `from`, `type`, and `id` on every single stanza. Avoiding 4+ heap allocations per stanza matters significantly on the hot path.
-- **Wish**: `Document::attribute_str(&self, el: NodeId, name: impl AsName) -> Option<&str>` (returning `None` or falling back when stored as a non-string typed value).
+### 2. Borrowing attribute accessor (`attribute_str`) — **Done on `exi` `main` (0.4)**
+- Added `Document::attribute_str(&self, element: NodeId, name: impl AsName) -> Option<&str>` in `src/dom/attr.rs`.
+- Returns `Some(s)` when the attribute is stored as `Value::Str(s)`, and `None` when absent or stored as a non-string typed value.
+- **In `accordance`**: switch `stanza.rs` hot-path reads of `to`, `from`, `type`, and `id` from `attribute()` to `attribute_str()` to eliminate 4+ `String` allocations per stanza.
 
-### 3. `Document::try_clone` / `Clone`
-- **Current 0.3 behavior**: Deep-cloning a `Document` requires creating a new `Document::new(strings)`, calling `new_doc.import(&src, root, true)`, and calling `new_doc.set_root(new_root)`.
-- **Impact in `accordance`**: Needed for `tap` fan-out (read-only observers like archiving/metrics) and `broadcast` handlers.
-- **Wish**: Built-in `Document::try_clone(&self) -> Result<Document<'g>>` (or `Clone`) — ideally with copy-on-write / shared immutable nodes for read-only taps!
+### 3. `Document::try_clone` / `Clone` — **Done on `exi` `main` (0.4)**
+- Added `Document::try_clone(&self) -> Result<Document<'g>>` in `src/dom/copy.rs`.
+- Preserves `url()` and all top-level nodes (element root, comments, PIs, and DOCTYPE) sharing the same `GlobalStrings` pool.
+- Currently performs a deep copy via `import`; copy-on-write / shared immutable nodes can be evaluated later if `tap` fan-out profiling justifies it.
 
-### 4. Convenience `Document::parse_exi` / `Document::to_exi`
-- **Current 0.3 behavior**: XML has `Document::parse_xml` and `Document::to_xml`, whereas EXI requires constructing `Reader`/`ReaderConfig` (`feed`, `end_input`, `Document::read`) and `Writer`/`WriterConfig` (`doc.write`, `into_sink`).
-- **Wish**: Symmetric `Document::parse_exi(strings, bytes, grammars)` and `Document::to_exi(grammars, opts)` helpers (and optionally `Document::parse_wire` using `header::sniff`).
+### 4. Convenience `Document::parse_exi` / `Document::to_exi` / `parse_wire` — **Done on `exi` `main` (0.4)**
+- Added in `src/dom/io.rs`:
+  - `Document::parse_exi(strings: &'g GlobalStrings, exi: &[u8], grammars: &Grammars<'g>) -> Result<Document<'g>>`
+  - `Document::to_exi(&self, grammars: &Grammars<'g>, opts: Options) -> Result<Vec<u8>>`
+  - `Document::parse_wire(strings: &'g GlobalStrings, bytes: &[u8], grammars: &Grammars<'g>) -> Result<Document<'g>>` (dispatches EXI vs XML via `header::sniff`, gated on `feature = "xml"`).
 
-### 5. Streaming envelope-peek / raw-EXI passthrough
-- **Current 0.3 behavior**: Even when a stanza matches only fast-path envelope interests (no XPath guard), `accordance` parses the entire stanza into a `Document` and re-encodes it when forwarding.
-- **Wish**: A lightweight helper over `Reader` (using `skip_element()` after reading root element name, attributes, and the first child element's QName) that extracts `{kind, type, to, from, id, payload_ns, payload_local}` without materializing a DOM, enabling raw-EXI byte passthrough on non-XPath routes.
+### 5. Streaming envelope-peek / raw-EXI passthrough — **Belongs in `accordance`**
+- **Why in `accordance`**: `{kind, type, to, from, id, payload_ns, payload_local}` are XMPP stanza concepts, not EXI concepts. Keeping `exi` protocol-neutral keeps it reusable across unrelated formats.
+- **How to build it in `accordance`**: use `exi::Reader` directly (read root `StartElement`, envelope `Attribute`s, and the first child `StartElement`'s QName, then stop — without constructing a `Document`). If no matched `Interest` has an XPath guard, forward the original raw EXI byte slice untouched. If any `Reader` ergonomics are missing for early stop / skipping subtrees, request *generic* event-stream helpers from `exi`.
 
-### 6. Grammar registry / `schemaId` lookup for per-stanza `.exig` streams
-- **Current 0.3 behavior**: `exi::reader` notes that a `schemaId` naming a schema is not resolved automatically; the caller must already know which `Grammars` to attach before decoding the header.
-- **Impact in `accordance`**: With XEP-0322 / document-per-stanza EXI, consecutive frames on the same connection may use different per-namespace `.exig` grammars identified by the header's `schemaId` (or grammar digest).
-- **Wish**: A `GrammarRegistry` / `parse_header` -> `schemaId` -> `ReaderConfig` dispatch helper (plus built-in framing/error/interest digest helpers) so routers can decode mixed-grammar stanza streams cleanly.
+### 6. Grammar registry / `schemaId` lookup for per-stanza `.exig` streams — **Done on `exi` `main` (0.4)**
+- Added `exi::grammar::GrammarRegistry<'g>` in `src/grammar/registry.rs`:
+  - `GrammarRegistry::new(default: &'g Grammars<'g>) -> Self`
+  - `with_builtin_types(self, grammars: &'g Grammars<'g>) -> Self`
+  - `register(&mut self, schema_id: impl Into<Box<str>>, grammars: &'g Grammars<'g>)`
+  - `resolve(&self, schema_id: &SchemaId) -> Option<&'g Grammars<'g>>`
+  - `grammars_for_stream(&self, bytes: &[u8], limits: &Limits) -> Result<&'g Grammars<'g>>`
+- Handles `SchemaId::Absent`, `SchemaId::Nil`, `SchemaId::BuiltinTypes` (`""`), and `SchemaId::Id(id)` via `header::parse_header`, returning `ErrorKind::Schema` for unregistered explicit ids.
+- **Also note**: `exi` now has `exi::validate::{ValidationMode, Validator, ValidationResult}` and `Document::validate` / `validate_node` for schema validation without encoding EXI bytes.
 
-### 7. Optional `Document::new_child_attr` / small builder ergonomics
-- Minor quality-of-life request: `exi::dom::Document` already feels very clean; a small fluent helper or `set_attributes(&mut self, el, &[(&str, &str)])` would trim repetitive error-propagating attribute calls when constructing stanzas and `<interests/>` control documents.
+### 7. Optional `set_attributes` / small builder ergonomics — **Done on `exi` `main` (0.4)**
+- Added `Document::set_attributes(&mut self, element: NodeId, attrs: &[(&str, &str)]) -> Result<()>` in `src/dom/attr.rs`.
 
 ---
 
 ## `exege` 0.4
 
-### 1. `Send + Sync` `CompiledXPath` and `StaticContext`
-- **Current 0.3 behavior**: `StaticContext`, `CompiledXPath`, and internal `XdmMap`/`XdmArray`/`Sequence` representations use `Rc` instead of `Arc`, making them `!Send + !Sync`.
-- **Impact in `accordance`**: Same as `exi` — prevents sharing compiled XPath route guards across worker threads in a multi-threaded router.
-- **Wish**: Replace internal `Rc` with `Arc` (or gate behind a `sync` feature) so `CompiledXPath: Send + Sync`.
+### 1. `Send + Sync` `CompiledXPath` and `StaticContext` — **Done on `exege` `main` (0.4)**
+- Switched `StaticContext`, `Expr` (`Construct`, `Namespaces`, `InlineFunction`), and `Scope` internal `Rc` fields to `Arc` (including `StaticContext::with_schema` / `schema()`).
+- Compile-time `Send + Sync` assertions are now enforced in doctests on both `StaticContext` and `CompiledXPath`.
+- Note: runtime `Sequence`, `XdmMap`, and `XdmArray` still use `Rc` (evaluated within a single worker), keeping hot-path runtime evaluation lock-free.
 
-### 2. Zero-clone boolean guard evaluation (`matches_doc`)
-- **Current 0.3 behavior**: Evaluating a `CompiledXPath` requires constructing `DynamicContext::from_doc(&doc)`, and inside `CompiledXPath::evaluate` it clones both `DynamicContext` and `self.scope` (`StaticContext`) on every call.
-- **Impact in `accordance`**: `InterestIndex` evaluates guards strictly as boolean predicates over a single document with no dynamic variables.
-- **Wish**: `CompiledXPath::matches_doc(&self, doc: &Document<'_>) -> Result<bool>` (or `evaluate_ebv`) that borrows `&self.scope` without cloning `StaticContext`/`DynamicContext` per stanza.
+### 2. Zero-clone boolean guard evaluation (`matches_doc`) — **Done on `exege` `main` (0.4)**
+- Added `CompiledXPath::matches_doc(&self, doc: &Document<'_>) -> Result<bool>` in `src/xpath/eval/compile.rs`.
+- Evaluates the expression's effective boolean value directly over `doc` using `&self.scope` without cloning `DynamicContext` twice. Also trimmed an extra `StaticContext` clone in `CompiledXPath::evaluate`.
+- **In `accordance`**: replace `DynamicContext::from_doc` + `query.evaluate` + `effective_boolean_value` in `index.rs` with `query.matches_doc(&doc)`.
 
-### 3. Multi-expression / compiled XPath decision tree API
-- **Current 0.3 behavior**: Each registered `Interest` holds an independent `CompiledXPath`, evaluated one by one against every candidate stanza.
-- **Impact in `accordance`**: Core `accordance` roadmap goal (`PLAN.md` §2.C) — evaluating shared path steps and attribute predicates once across hundreds/thousands of interests.
-- **Wish**: A multi-pattern / decision-tree compiler API (e.g. `XPathSet` / `DecisionTree`) accepting `(id, expr, static_ctx)` pairs and returning all matching `id`s in a single pass over the document.
+### 3. Multi-expression / compiled XPath decision tree API — **Build in `accordance` first**
+- **Why in `accordance` first**: a real decision tree benefits heavily from `accordance`'s exact stanza shape (fixed 3 root kinds, envelope attributes, single primary payload element). Now that `exege` exposes `CompiledXPath::expr()` and `static_context()`, `accordance` can inspect each guard AST, hoist common checks (`kind`, `type`, `payload` QName, simple `@attr='literal'` tests) into a shared trie/table, and only evaluate residual predicates via `matches_doc`.
+- Once the pattern settles and shows clear reuse beyond XMPP, graduating a generic `XPathSet` into `exege` is a clean two-way door.
 
-### 4. Public AST / predicate inspection on `CompiledXPath`
-- **Current 0.3 behavior**: `CompiledXPath`'s `expression` and `scope` fields are private.
-- **Impact in `accordance`**: Prevents a router from inspecting an incoming peer's XPath guard to verify ACL safety, estimate evaluation cost (DoS protection against expensive `//` or recursive expressions), or automatically derive fast-path envelope index keys (`kind`, `type`, `payload`).
-- **Wish**: Read-only accessors (e.g. `CompiledXPath::expr() -> &Expr`, complexity/depth estimate, or helper to detect envelope-only predicates).
+### 4. Public AST / predicate inspection on `CompiledXPath` — **Done on `exege` `main` (0.4)**
+- Added `CompiledXPath::expr(&self) -> &Expr` and `CompiledXPath::static_context(&self) -> &StaticContext` in `src/xpath/eval/compile.rs`.
+- **In `accordance`**: use these on incoming peer `<interests/>` guards to:
+  1. Reject unsafe or expensive constructs (e.g. `Axis::Descendant` / `Axis::DescendantOrSelf`, deep nesting, arbitrary function calls) as an ACL/DoS gate.
+  2. Derive fast-path envelope index keys (`kind`, `type`, payload namespace/local name) automatically so guards don't have to be duplicated manually.
 
-### 5. Streaming XPath subset over `exi::EventSource`
-- **Current 0.3 behavior**: XPath evaluation requires a materialized `exi::dom::Document` via `TreeView`.
-- **Wish**: Forward-only streaming evaluator for simple downward paths and attribute predicates (e.g. `/iq/c:command[@node='restart']`) directly over `exi::EventSource`, avoiding DOM allocation altogether for common routing guards.
+### 5. Streaming XPath subset over `exi::EventSource` — **Deferred (post-0.4)**
+- Streaming Layer 1 XPath evaluation is explicitly out of scope for `exege` 0.4 and is a large standalone project.
+- In `accordance`, combine the streaming envelope peek (`exi` #5 above) with `CompiledXPath::matches_doc` (`exege` #2) first; only revisit a streaming XPath engine if profiling shows DOM construction for *XPath-guarded* stanzas dominates latency.
