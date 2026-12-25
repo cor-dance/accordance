@@ -588,18 +588,8 @@ pub struct InterestsEnvelope {
     pub interests: Vec<Interest>,
 }
 
-/// Encode an `<interests/>` control message into an [`exi::dom::Document`].
-pub fn encode_interests_doc<'g>(
-    strings: &'g GlobalStrings,
-    interest_ns: &str,
-    mode: InterestMode,
-    interests: &[Interest],
-) -> Result<Document<'g>, InterestCodecError> {
-    encode_interests_doc_with_id(strings, interest_ns, None, mode, interests)
-}
-
 /// Encode an `<interests/>` control message with an optional correlation `id`.
-pub fn encode_interests_doc_with_id<'g>(
+pub fn encode_interests_doc<'g>(
     strings: &'g GlobalStrings,
     interest_ns: &str,
     id: Option<&str>,
@@ -919,8 +909,8 @@ mod tests {
                 )),
         ];
 
-        let doc =
-            encode_interests_doc(&strings, INTEREST_NS, InterestMode::Replace, &items).unwrap();
+        let doc = encode_interests_doc(&strings, INTEREST_NS, None, InterestMode::Replace, &items)
+            .unwrap();
         let ns = ProtocolNamespaces::default();
 
         // XML round-trip

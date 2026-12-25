@@ -16,8 +16,7 @@ pub use index::{EntryId, IndexError, IndexedInterest, InterestIndex, OwnerId, XP
 pub use interest::{
     DiscoIdentity, Interest, InterestAffinity, InterestCodecError, InterestMode, InterestRole,
     InterestsEnvelope, Specificity, SummaryKey, decode_interests_doc, decode_interests_envelope,
-    encode_interests_ack_doc, encode_interests_doc, encode_interests_doc_with_id, match_payload,
-    summarize_interests,
+    encode_interests_ack_doc, encode_interests_doc, match_payload, summarize_interests,
 };
 pub use jid::{JID, JidError};
 pub use protocol::{
@@ -34,9 +33,8 @@ pub use stanza::{
     peek_exi_envelope,
 };
 pub use transport::{
-    AclPolicy, AclRule, FrameCodec, LengthPrefixedFraming, PeerClient, PeerMode, RouterServer,
-    ServerConfig, TlsMaterial, TlsPaths, TransportError, WireMessage, build_client_config,
-    build_server_config, decode_wire_message, decode_wire_message_with_registry, encode_close,
-    encode_control_error, encode_control_error_with_id, encode_doc, encode_interests,
-    encode_interests_ack, encode_open, encode_open_with_options, extract_san_identities,
+    AclPolicy, AclRule, LengthPrefixedFraming, PeerClient, PeerMode, RouterServer, ServerConfig,
+    TlsMaterial, TlsPaths, TransportError, WireMessage, build_client_config, build_server_config,
+    decode_wire_message, decode_wire_message_with_registry, encode_close, encode_control_error,
+    encode_doc, encode_interests, encode_interests_ack, encode_open, extract_san_identities,
 };

@@ -39,7 +39,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 use crate::index::OwnerId;
 use crate::interest::{
     Interest, InterestMode, InterestRole, decode_interests_envelope, encode_interests_ack_doc,
-    encode_interests_doc_with_id,
+    encode_interests_doc,
 };
 use crate::jid::{JID, domain_within};
 use crate::protocol::{
@@ -89,22 +89,6 @@ impl From<exi::Error> for TransportError {
     }
 }
 
-/// Abstract frame boundary codec so framing can evolve independently of routing.
-pub trait FrameCodec: Send + Sync {
-    /// Read the next payload frame, or `Ok(None)` on clean EOF.
-    fn read_frame<'a, R: AsyncRead + Unpin + Send>(
-        &'a self,
-        reader: &'a mut R,
-    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, TransportError>> + Send + 'a;
-
-    /// Write a single payload frame.
-    fn write_frame<'a, W: AsyncWrite + Unpin + Send>(
-        &'a self,
-        writer: &'a mut W,
-        payload: &'a [u8],
-    ) -> impl std::future::Future<Output = Result<(), TransportError>> + Send + 'a;
-}
-
 /// 4-byte big-endian unsigned length-prefixed framing matching the reference transport.
 #[derive(Copy, Clone, Debug)]
 pub struct LengthPrefixedFraming {
@@ -119,8 +103,9 @@ impl Default for LengthPrefixedFraming {
     }
 }
 
-impl FrameCodec for LengthPrefixedFraming {
-    async fn read_frame<R: AsyncRead + Unpin + Send>(
+impl LengthPrefixedFraming {
+    /// Read the next payload frame, or `Ok(None)` on clean EOF.
+    pub async fn read_frame<R: AsyncRead + Unpin + Send>(
         &self,
         reader: &mut R,
     ) -> Result<Option<Vec<u8>>, TransportError> {
@@ -142,7 +127,8 @@ impl FrameCodec for LengthPrefixedFraming {
         Ok(Some(buf))
     }
 
-    async fn write_frame<W: AsyncWrite + Unpin + Send>(
+    /// Write a single payload frame.
+    pub async fn write_frame<W: AsyncWrite + Unpin + Send>(
         &self,
         writer: &mut W,
         payload: &[u8],
@@ -350,24 +336,9 @@ pub fn encode_doc<'g>(
     }
 }
 
-/// Build and encode an `<open/>` framing frame.
-pub fn encode_open(
-    strings: &GlobalStrings,
-    namespaces: &ProtocolNamespaces,
-    to: &str,
-    from: Option<&str>,
-    encoding: WireEncoding,
-    grammars: &Grammars<'_>,
-    exi_cfg: &ExiCodecConfig,
-) -> Result<Vec<u8>, TransportError> {
-    encode_open_with_options(
-        strings, namespaces, to, from, None, None, encoding, grammars, exi_cfg,
-    )
-}
-
 /// Build and encode an `<open/>` framing frame with optional `mode` and `encoding` negotiation.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_open_with_options(
+pub fn encode_open(
     strings: &GlobalStrings,
     namespaces: &ProtocolNamespaces,
     to: &str,
@@ -419,7 +390,7 @@ pub fn encode_interests(
     grammars: &Grammars<'_>,
     exi_cfg: &ExiCodecConfig,
 ) -> Result<Vec<u8>, TransportError> {
-    let doc = encode_interests_doc_with_id(strings, &namespaces.interest, None, mode, interests)
+    let doc = encode_interests_doc(strings, &namespaces.interest, None, mode, interests)
         .map_err(|err| TransportError::Protocol(err.to_string()))?;
     encode_doc(&doc, encoding, grammars, exi_cfg)
 }
@@ -438,23 +409,9 @@ pub fn encode_interests_ack(
     encode_doc(&doc, encoding, grammars, exi_cfg)
 }
 
-/// Build and encode a top-level `<error/>` control frame in `namespaces.interest`.
-pub fn encode_control_error(
-    strings: &GlobalStrings,
-    namespaces: &ProtocolNamespaces,
-    error: &StanzaError,
-    encoding: WireEncoding,
-    grammars: &Grammars<'_>,
-    exi_cfg: &ExiCodecConfig,
-) -> Result<Vec<u8>, TransportError> {
-    encode_control_error_with_id(
-        strings, namespaces, None, error, encoding, grammars, exi_cfg,
-    )
-}
-
 /// Build and encode a top-level `<error/>` control frame in `namespaces.interest`
 /// with an optional correlation `id`.
-pub fn encode_control_error_with_id(
+pub fn encode_control_error(
     strings: &GlobalStrings,
     namespaces: &ProtocolNamespaces,
     id: Option<&str>,
@@ -1366,7 +1323,7 @@ impl RouterServer {
                                 disconnect: Some(disconnect),
                             });
                             // Send <open mode="router"/> upstream.
-                            if let Ok(open_bytes) = encode_open_with_options(
+                            if let Ok(open_bytes) = encode_open(
                                 &strings,
                                 namespaces,
                                 &self.config.domain,
@@ -1502,6 +1459,7 @@ async fn handle_peer_frame<'g>(
             if let Ok(bytes) = encode_control_error(
                 strings,
                 namespaces,
+                None,
                 &stz_err,
                 peer_encoding,
                 grammars,
@@ -1530,7 +1488,7 @@ async fn handle_peer_frame<'g>(
             };
             if let Some(active_mode) = active_mode {
                 let domain = router.domain();
-                if let Ok(reply) = encode_open_with_options(
+                if let Ok(reply) = encode_open(
                     strings,
                     namespaces,
                     &domain,
@@ -1572,7 +1530,7 @@ async fn handle_peer_frame<'g>(
                     if let Err(err) = acl.authorize(&sans, item) {
                         tracing::warn!(peer_id, error = %err, "rejected unauthorized interest");
                         let stz_err = StanzaError::forbidden(err.to_string());
-                        if let Ok(bytes) = encode_control_error_with_id(
+                        if let Ok(bytes) = encode_control_error(
                             strings,
                             namespaces,
                             id.as_deref(),
@@ -1669,7 +1627,7 @@ async fn handle_peer_frame<'g>(
                 }
                 Err(err) => {
                     let stz_err = StanzaError::bad_request(err.to_string());
-                    if let Ok(bytes) = encode_control_error_with_id(
+                    if let Ok(bytes) = encode_control_error(
                         strings,
                         namespaces,
                         id.as_deref(),
@@ -2128,7 +2086,7 @@ impl PeerClient {
         let bytes = {
             let strings = GlobalStrings::new(GlobalConfig::new())?;
             let grammars = self.exi_codec.grammars.attach(&strings)?;
-            encode_open_with_options(
+            encode_open(
                 &strings,
                 &self.namespaces,
                 to,
@@ -2162,14 +2120,9 @@ impl PeerClient {
         let bytes = {
             let strings = GlobalStrings::new(GlobalConfig::new())?;
             let grammars = self.exi_codec.grammars.attach(&strings)?;
-            let doc = encode_interests_doc_with_id(
-                &strings,
-                &self.namespaces.interest,
-                id,
-                mode,
-                interests,
-            )
-            .map_err(|err| TransportError::Protocol(err.to_string()))?;
+            let doc =
+                encode_interests_doc(&strings, &self.namespaces.interest, id, mode, interests)
+                    .map_err(|err| TransportError::Protocol(err.to_string()))?;
             encode_doc(&doc, self.encoding, &grammars, &self.exi_codec)?
         };
         self.send_raw(&bytes).await
