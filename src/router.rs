@@ -285,7 +285,8 @@ impl<'g> Router<'g> {
 
     /// Incrementally add interests owned by `owner` and trigger at most one upstream sync.
     ///
-    /// Existing interests owned by `owner` are not recompiled.
+    /// Existing interests owned by `owner` are not recompiled. Identical
+    /// `(owner, interest)` entries are deduplicated in place.
     pub fn add_owner_interests(
         &self,
         owner: OwnerId,
@@ -295,7 +296,7 @@ impl<'g> Router<'g> {
         {
             let mut st = self.inner.borrow_mut();
             for (interest, handler) in entries {
-                ids.push(st.index.insert(owner, interest, handler)?);
+                ids.push(st.index.insert_or_update(owner, interest, handler)?);
             }
         }
         if !ids.is_empty() {
@@ -730,6 +731,12 @@ impl<'g> Router<'g> {
             return Selected::Single {
                 handler: Rc::clone(&tied[0].1),
             };
+        }
+        if tied
+            .iter()
+            .any(|(i, _)| i.affinity == InterestAffinity::Broadcast)
+        {
+            return Selected::Broadcast(tied.iter().map(|(_, h)| Rc::clone(h)).collect());
         }
         let first = &tied[0].0;
         match first.affinity {

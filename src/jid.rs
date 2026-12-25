@@ -167,16 +167,23 @@ impl JID {
         self.local.is_none() && self.resource.is_none()
     }
 
-    /// Match this JID against an exact JID, resource wildcard, `*.domain` wildcard, or `*`.
+    /// Match this JID against an exact JID or wildcard pattern.
     ///
     /// Rules:
     /// - `"*"` matches every JID.
     /// - `"*.example.com"` matches `example.com` and any `*.example.com` subdomain.
-    /// - A domain-only pattern (no `@`, no `/`) matches any JID in that exact domain.
+    /// - `"*@example.com/*"` matches any full user JID (`local@example.com/<resource>`).
+    /// - `"*@example.com"` matches any bare user JID (`local@example.com`, no resource).
     /// - `"alice@example.com/*"` matches any full JID (`alice@example.com/<resource>`)
     ///   with a non-empty resourcepart, and does not match the bare JID.
-    /// - Otherwise, exact normalized equality is required.
+    /// - `""` (empty string) never matches a parsed JID; omitted-`to` matching is
+    ///   handled at the envelope layer (`Interest::matches_envelope`).
+    /// - Otherwise, exact normalized equality is required — a bare domain like
+    ///   `"example.com"` matches **only** the server JID `example.com`, never user JIDs.
     pub fn matches(&self, pattern: &str) -> bool {
+        if pattern.is_empty() {
+            return false;
+        }
         if pattern == "*" {
             return true;
         }
@@ -185,10 +192,20 @@ impl JID {
             if suffix.is_empty() {
                 return false;
             }
-            return self.domain == suffix
-                || (self.domain.len() > suffix.len()
-                    && self.domain.ends_with(&suffix)
-                    && self.domain.as_bytes()[self.domain.len() - suffix.len() - 1] == b'.');
+            return domain_within(&self.domain, &suffix);
+        }
+        if let Some(rest) = pattern.strip_prefix("*@") {
+            let (dom_raw, require_resource) = match rest.strip_suffix("/*") {
+                Some(d) => (d, true),
+                None => (rest, false),
+            };
+            let dom = dom_raw.trim_end_matches('.').to_lowercase();
+            if dom.is_empty() || dom.contains('@') || dom.contains('/') {
+                return false;
+            }
+            return self.local.is_some()
+                && self.domain == dom
+                && self.resource.is_some() == require_resource;
         }
         if let Some(bare_str) = pattern.strip_suffix("/*") {
             let Ok(target) = JID::parse(bare_str) else {
@@ -204,9 +221,6 @@ impl JID {
         let Ok(target) = JID::parse(pattern) else {
             return false;
         };
-        if target.is_bare() && !self.is_bare() && !pattern.contains('@') {
-            return self.domain == target.domain;
-        }
         self == &target
     }
 
@@ -214,6 +228,13 @@ impl JID {
     pub fn matches_jid(&self, other: &JID) -> bool {
         self == other
     }
+}
+
+pub(crate) fn domain_within(domain: &str, suffix: &str) -> bool {
+    domain == suffix
+        || (domain.len() > suffix.len()
+            && domain.ends_with(suffix)
+            && domain.as_bytes()[domain.len() - suffix.len() - 1] == b'.')
 }
 
 impl fmt::Display for JID {
@@ -276,39 +297,55 @@ mod tests {
     #[test]
     fn matching_rules() {
         let room = JID::parse("dev@muc.example.com/nick").unwrap();
+        let server = JID::parse("example.com").unwrap();
+        let alice_bare = JID::parse("alice@example.com").unwrap();
+        let alice_full = JID::parse("alice@example.com/web").unwrap();
+
+        // Global and subdomain wildcards.
         assert!(room.matches("*"));
         assert!(room.matches("*.example.com"));
         assert!(room.matches("*.muc.example.com"));
-        assert!(room.matches("muc.example.com"));
+        assert!(server.matches("*.example.com"));
+        assert!(alice_bare.matches("*.example.com"));
+        assert!(alice_full.matches("*.example.com"));
         assert!(!room.matches("*.other.org"));
         assert!(!room.matches("*.xample.com"));
-        assert!(
-            JID::parse("alice@example.com")
-                .unwrap()
-                .matches("alice@example.com")
-        );
-        assert!(
-            !JID::parse("alice@example.com")
-                .unwrap()
-                .matches("bob@example.com")
-        );
+
+        // Exact domain matches ONLY the domain JID itself.
+        assert!(server.matches("example.com"));
+        assert!(server.matches("Example.COM."));
+        assert!(!alice_bare.matches("example.com"));
+        assert!(!alice_full.matches("example.com"));
+        assert!(!room.matches("muc.example.com"));
+
+        // User-in-domain wildcards (`*@domain` and `*@domain/*`).
+        assert!(alice_bare.matches("*@example.com"));
+        assert!(!alice_full.matches("*@example.com"));
+        assert!(!server.matches("*@example.com"));
+        assert!(!room.matches("*@example.com"));
+        assert!(alice_full.matches("*@example.com/*"));
+        assert!(!alice_bare.matches("*@example.com/*"));
+        assert!(!server.matches("*@example.com/*"));
+        assert!(room.matches("*@muc.example.com/*"));
+        assert!(!room.matches("*@example.com/*"));
+
+        // Empty pattern never matches a parsed JID.
+        assert!(!server.matches(""));
+        assert!(!alice_bare.matches(""));
+
+        // Exact bare JID matching.
+        assert!(alice_bare.matches("alice@example.com"));
+        assert!(!alice_bare.matches("bob@example.com"));
+        assert!(!alice_full.matches("alice@example.com"));
 
         // Resource-wildcard matching (`local@domain/*`).
-        assert!(
-            JID::parse("alice@example.com/web")
-                .unwrap()
-                .matches("alice@example.com/*")
-        );
+        assert!(alice_full.matches("alice@example.com/*"));
         assert!(
             JID::parse("Alice@Example.COM/Mobile")
                 .unwrap()
                 .matches("alice@example.com/*")
         );
-        assert!(
-            !JID::parse("alice@example.com")
-                .unwrap()
-                .matches("alice@example.com/*")
-        );
+        assert!(!alice_bare.matches("alice@example.com/*"));
         assert!(
             !JID::parse("bob@example.com/web")
                 .unwrap()

@@ -40,7 +40,7 @@ use crate::interest::{
     Interest, InterestMode, InterestRole, decode_interests_envelope, encode_interests_ack_doc,
     encode_interests_doc_with_id,
 };
-use crate::jid::JID;
+use crate::jid::{JID, domain_within};
 use crate::protocol::{
     DEFAULT_MAX_FRAME_SIZE, ExiCodecConfig, ProtocolNamespaces, WireEncoding, XMPP_ADDR_OID,
 };
@@ -314,7 +314,7 @@ fn decode_wire_doc<'g>(
             .unwrap_or_default();
         return Ok(WireMessage::InterestsAck { id });
     }
-    if local == "error" {
+    if local == "error" && (namespaces.is_interest_ns(uri) || uri.is_empty()) {
         return Ok(WireMessage::ControlError(StanzaError::from_element(
             &doc, root,
         )));
@@ -436,20 +436,25 @@ pub fn encode_interests_ack(
     encode_doc(&doc, encoding, grammars, exi_cfg)
 }
 
-/// Build and encode a top-level `<error/>` control frame.
+/// Build and encode a top-level `<error/>` control frame in `namespaces.interest`.
 pub fn encode_control_error(
     strings: &GlobalStrings,
+    namespaces: &ProtocolNamespaces,
     error: &StanzaError,
     encoding: WireEncoding,
     grammars: &Grammars<'_>,
     exi_cfg: &ExiCodecConfig,
 ) -> Result<Vec<u8>, TransportError> {
-    encode_control_error_with_id(strings, None, error, encoding, grammars, exi_cfg)
+    encode_control_error_with_id(
+        strings, namespaces, None, error, encoding, grammars, exi_cfg,
+    )
 }
 
-/// Build and encode a top-level `<error/>` control frame with an optional correlation `id`.
+/// Build and encode a top-level `<error/>` control frame in `namespaces.interest`
+/// with an optional correlation `id`.
 pub fn encode_control_error_with_id(
     strings: &GlobalStrings,
+    namespaces: &ProtocolNamespaces,
     id: Option<&str>,
     error: &StanzaError,
     encoding: WireEncoding,
@@ -457,7 +462,7 @@ pub fn encode_control_error_with_id(
     exi_cfg: &ExiCodecConfig,
 ) -> Result<Vec<u8>, TransportError> {
     let mut doc = Document::new(strings);
-    let root = error.to_element(&mut doc)?;
+    let root = error.to_element_in_ns(&mut doc, &namespaces.interest)?;
     if let Some(id) = id {
         doc.set_attribute(root, "id", id)?;
     }
@@ -701,6 +706,11 @@ impl AclRule {
 }
 
 /// Checks whether `allowed` subsumes `requested` for a `to` JID pattern.
+///
+/// Matches the exact grammar of [`JID::matches`] and `Interest::matches_envelope`:
+/// `*`, `""` (omitted `to`), `*.domain`, `*@domain/*`, `*@domain`,
+/// `local@domain/*`, exact `domain`, exact `local@domain`, and exact
+/// `local@domain/resource`.
 fn to_pattern_allows(allowed: &str, requested: &str) -> bool {
     if allowed == "*" {
         return true;
@@ -708,18 +718,67 @@ fn to_pattern_allows(allowed: &str, requested: &str) -> bool {
     if requested == "*" {
         return false;
     }
+    if allowed.is_empty() {
+        return requested.is_empty();
+    }
+    if requested.is_empty() {
+        return false;
+    }
     if let Some(allowed_suffix) = allowed.strip_prefix("*.") {
         let a_norm = allowed_suffix.trim_end_matches('.').to_lowercase();
+        if a_norm.is_empty() {
+            return false;
+        }
         if let Some(req_suffix) = requested.strip_prefix("*.") {
             let r_norm = req_suffix.trim_end_matches('.').to_lowercase();
-            return r_norm == a_norm || r_norm.ends_with(&format!(".{a_norm}"));
+            return !r_norm.is_empty() && domain_within(&r_norm, &a_norm);
+        }
+        if let Some(req_rest) = requested.strip_prefix("*@") {
+            let dom_raw = req_rest.strip_suffix("/*").unwrap_or(req_rest);
+            let r_norm = dom_raw.trim_end_matches('.').to_lowercase();
+            return !r_norm.is_empty()
+                && !r_norm.contains('@')
+                && !r_norm.contains('/')
+                && domain_within(&r_norm, &a_norm);
         }
         if let Some(req_bare) = requested.strip_suffix("/*") {
-            return JID::parse(req_bare).is_ok_and(|j| j.matches(allowed));
+            return JID::parse(req_bare)
+                .is_ok_and(|j| j.is_bare() && domain_within(j.domain(), &a_norm));
         }
-        return JID::parse(requested).is_ok_and(|j| j.matches(allowed));
+        return JID::parse(requested).is_ok_and(|j| domain_within(j.domain(), &a_norm));
     }
     if requested.starts_with("*.") {
+        return false;
+    }
+    if let Some(allowed_rest) = allowed.strip_prefix("*@") {
+        let (a_dom_raw, a_require_resource) = match allowed_rest.strip_suffix("/*") {
+            Some(d) => (d, true),
+            None => (allowed_rest, false),
+        };
+        let a_dom = a_dom_raw.trim_end_matches('.').to_lowercase();
+        if a_dom.is_empty() || a_dom.contains('@') || a_dom.contains('/') {
+            return false;
+        }
+        if let Some(req_rest) = requested.strip_prefix("*@") {
+            let (r_dom_raw, r_require_resource) = match req_rest.strip_suffix("/*") {
+                Some(d) => (d, true),
+                None => (req_rest, false),
+            };
+            let r_dom = r_dom_raw.trim_end_matches('.').to_lowercase();
+            return a_require_resource == r_require_resource && r_dom == a_dom;
+        }
+        if let Some(req_bare) = requested.strip_suffix("/*") {
+            return a_require_resource
+                && JID::parse(req_bare)
+                    .is_ok_and(|j| j.local().is_some() && j.domain() == a_dom && j.is_bare());
+        }
+        return JID::parse(requested).is_ok_and(|j| {
+            j.local().is_some()
+                && j.domain() == a_dom
+                && j.resource().is_some() == a_require_resource
+        });
+    }
+    if requested.starts_with("*@") {
         return false;
     }
     if let Some(allowed_bare) = allowed.strip_suffix("/*") {
@@ -839,7 +898,8 @@ impl AclPolicy {
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub domain: String,
-    pub listen_addr: SocketAddr,
+    /// Optional TCP listen address (`None` for Unix-socket-only mode).
+    pub listen_addr: Option<SocketAddr>,
     /// Optional Unix domain socket path (`AF_UNIX`) for local edges such as Apache `mod_xmpp`.
     pub unix_listen_path: Option<PathBuf>,
     /// Optional octal permissions applied to `unix_listen_path` (e.g. `0o660`).
@@ -859,9 +919,31 @@ impl ServerConfig {
     pub fn plain_tcp(domain: impl Into<String>, listen_addr: SocketAddr) -> Self {
         Self {
             domain: domain.into(),
-            listen_addr,
+            listen_addr: Some(listen_addr),
             unix_listen_path: None,
             unix_socket_mode: None,
+            upstream_addr: None,
+            upstream_server_name: None,
+            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            encoding: WireEncoding::Xml,
+            namespaces: ProtocolNamespaces::default(),
+            exi_codec: ExiCodecConfig::default(),
+            tls: None,
+            acl: AclPolicy::allow_all(),
+        }
+    }
+
+    /// Unix-domain-socket-only configuration (no TCP listener opened).
+    pub fn unix_only(
+        domain: impl Into<String>,
+        path: impl Into<PathBuf>,
+        mode: Option<u32>,
+    ) -> Self {
+        Self {
+            domain: domain.into(),
+            listen_addr: None,
+            unix_listen_path: Some(path.into()),
+            unix_socket_mode: mode,
             upstream_addr: None,
             upstream_server_name: None,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
@@ -988,17 +1070,39 @@ struct PeerState {
 /// Bound stanza router server ready to run inside a [`tokio::task::LocalSet`].
 pub struct RouterServer {
     config: ServerConfig,
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     #[cfg(unix)]
     unix_listener: Option<UnixListener>,
-    local_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
 }
 
 impl RouterServer {
-    /// Bind the listening TCP socket (and optional Unix socket) and prepare the server.
+    /// Bind the configured TCP socket and/or Unix domain socket and prepare the server.
     pub async fn bind(config: ServerConfig) -> Result<Self, TransportError> {
-        let listener = TcpListener::bind(config.listen_addr).await?;
-        let local_addr = listener.local_addr()?;
+        if config.listen_addr.is_none() && config.unix_listen_path.is_none() {
+            return Err(TransportError::Protocol(
+                "at least one of listen_addr or unix_listen_path must be configured".to_owned(),
+            ));
+        }
+
+        if let Some(addr) = config.listen_addr
+            && config.tls.is_none()
+            && config.acl.allow_all
+        {
+            tracing::warn!(
+                addr = %addr,
+                "TCP listener bound without TLS and with allow_all ACL; consider Unix-only mode or enabling mTLS"
+            );
+        }
+
+        let (listener, local_addr) = match config.listen_addr {
+            Some(addr) => {
+                let tcp = TcpListener::bind(addr).await?;
+                let bound = tcp.local_addr()?;
+                (Some(tcp), Some(bound))
+            }
+            None => (None, None),
+        };
 
         #[cfg(unix)]
         let unix_listener = if let Some(ref path) = config.unix_listen_path {
@@ -1029,8 +1133,8 @@ impl RouterServer {
         })
     }
 
-    /// Return the actual bound socket address (useful when binding port `0`).
-    pub fn local_addr(&self) -> SocketAddr {
+    /// Return the bound TCP socket address, or `None` in Unix-socket-only mode.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
     }
 
@@ -1076,45 +1180,46 @@ impl RouterServer {
 
         // Spawn accept loop on tokio tasks (I/O + TLS only).
         let next_peer_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
-        let listener = self.listener;
-        let ev_tx_accept = ev_tx.clone();
-        let next_pid_tcp = Arc::clone(&next_peer_id);
-        let accept_task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, addr)) = listener.accept().await else {
-                    break;
-                };
-                let peer_id = next_pid_tcp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let ev_tx = ev_tx_accept.clone();
-                let acceptor = tls_acceptor.clone();
-                tokio::spawn(async move {
-                    if let Some(acceptor) = acceptor {
-                        let tls_stream = match acceptor.accept(stream).await {
-                            Ok(s) => s,
-                            Err(err) => {
-                                tracing::warn!(peer = %addr, error = %err, "mTLS handshake failed");
-                                return;
-                            }
-                        };
-                        let sans = extract_peer_sans_from_tls(&tls_stream);
-                        let (out_tx, out_rx) = mpsc::unbounded_channel();
-                        let _ = ev_tx.send(ServerEvent::PeerConnected {
-                            peer_id,
-                            sans,
-                            tx: out_tx,
-                        });
-                        pump_peer(peer_id, tls_stream, framing, out_rx, ev_tx).await;
-                    } else {
-                        let (out_tx, out_rx) = mpsc::unbounded_channel();
-                        let _ = ev_tx.send(ServerEvent::PeerConnected {
-                            peer_id,
-                            sans: Vec::new(),
-                            tx: out_tx,
-                        });
-                        pump_peer(peer_id, stream, framing, out_rx, ev_tx).await;
-                    }
-                });
-            }
+        let accept_task = self.listener.map(|listener| {
+            let ev_tx_accept = ev_tx.clone();
+            let next_pid_tcp = Arc::clone(&next_peer_id);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, addr)) = listener.accept().await else {
+                        break;
+                    };
+                    let peer_id = next_pid_tcp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let ev_tx = ev_tx_accept.clone();
+                    let acceptor = tls_acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Some(acceptor) = acceptor {
+                            let tls_stream = match acceptor.accept(stream).await {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    tracing::warn!(peer = %addr, error = %err, "mTLS handshake failed");
+                                    return;
+                                }
+                            };
+                            let sans = extract_peer_sans_from_tls(&tls_stream);
+                            let (out_tx, out_rx) = mpsc::unbounded_channel();
+                            let _ = ev_tx.send(ServerEvent::PeerConnected {
+                                peer_id,
+                                sans,
+                                tx: out_tx,
+                            });
+                            pump_peer(peer_id, tls_stream, framing, out_rx, ev_tx).await;
+                        } else {
+                            let (out_tx, out_rx) = mpsc::unbounded_channel();
+                            let _ = ev_tx.send(ServerEvent::PeerConnected {
+                                peer_id,
+                                sans: Vec::new(),
+                                tx: out_tx,
+                            });
+                            pump_peer(peer_id, stream, framing, out_rx, ev_tx).await;
+                        }
+                    });
+                }
+            })
         });
 
         #[cfg(unix)]
@@ -1190,6 +1295,7 @@ impl RouterServer {
                                 grammars,
                                 namespaces,
                                 exi_cfg,
+                                encoding,
                                 acl,
                                 &router,
                                 &peers,
@@ -1287,7 +1393,9 @@ impl RouterServer {
             }
         }
 
-        accept_task.abort();
+        if let Some(task) = accept_task {
+            task.abort();
+        }
         #[cfg(unix)]
         if let Some(task) = unix_accept_task {
             task.abort();
@@ -1307,6 +1415,7 @@ async fn handle_peer_frame<'g>(
     grammars: &Grammars<'g>,
     namespaces: &ProtocolNamespaces,
     exi_cfg: &ExiCodecConfig,
+    upstream_encoding: WireEncoding,
     acl: &AclPolicy,
     router: &Router<'g>,
     peers: &Rc<RefCell<HashMap<u64, PeerState>>>,
@@ -1330,9 +1439,14 @@ async fn handle_peer_frame<'g>(
         Err(err) => {
             tracing::warn!(peer_id, error = %err, "malformed wire frame");
             let stz_err = StanzaError::bad_request(err.to_string());
-            if let Ok(bytes) =
-                encode_control_error(strings, &stz_err, peer_encoding, grammars, exi_cfg)
-                && let Some(peer) = peers.borrow().get(&peer_id)
+            if let Ok(bytes) = encode_control_error(
+                strings,
+                namespaces,
+                &stz_err,
+                peer_encoding,
+                grammars,
+                exi_cfg,
+            ) && let Some(peer) = peers.borrow().get(&peer_id)
             {
                 let _ = peer.tx.send(bytes);
             }
@@ -1408,6 +1522,7 @@ async fn handle_peer_frame<'g>(
                         let stz_err = StanzaError::forbidden(err.to_string());
                         if let Ok(bytes) = encode_control_error_with_id(
                             strings,
+                            namespaces,
                             id.as_deref(),
                             &stz_err,
                             current_enc,
@@ -1499,6 +1614,7 @@ async fn handle_peer_frame<'g>(
                     let stz_err = StanzaError::bad_request(err.to_string());
                     if let Ok(bytes) = encode_control_error_with_id(
                         strings,
+                        namespaces,
                         id.as_deref(),
                         &stz_err,
                         current_enc,
@@ -1531,7 +1647,7 @@ async fn handle_peer_frame<'g>(
                 }
                 if origin == Some(None) {
                     if let Ok(bytes) =
-                        encode_doc(stanza.document(), peer_encoding, grammars, exi_cfg)
+                        encode_doc(stanza.document(), upstream_encoding, grammars, exi_cfg)
                         && let Some(tx) = upstream_tx.borrow().as_ref()
                     {
                         let _ = tx.send(bytes);
@@ -2051,5 +2167,39 @@ mod tests {
             "alice@example.com/*",
             "alice@example.com"
         ));
+
+        // Exact domain does NOT subsume user JIDs.
+        assert!(to_pattern_allows("example.com", "example.com"));
+        assert!(!to_pattern_allows("example.com", "alice@example.com"));
+        assert!(!to_pattern_allows("example.com", "alice@example.com/web"));
+        assert!(!to_pattern_allows("example.com", "*@example.com"));
+        assert!(!to_pattern_allows("example.com", "*@example.com/*"));
+
+        // User-in-domain wildcards (`*@domain` and `*@domain/*`).
+        assert!(to_pattern_allows("*.example.com", "*@example.com"));
+        assert!(to_pattern_allows("*.example.com", "*@example.com/*"));
+        assert!(to_pattern_allows("*.example.com", "*@sub.example.com"));
+        assert!(to_pattern_allows("*@example.com", "*@example.com"));
+        assert!(to_pattern_allows("*@example.com", "alice@example.com"));
+        assert!(!to_pattern_allows("*@example.com", "alice@example.com/web"));
+        assert!(!to_pattern_allows("*@example.com", "example.com"));
+        assert!(!to_pattern_allows("*@example.com", "*@example.com/*"));
+        assert!(to_pattern_allows("*@example.com/*", "*@example.com/*"));
+        assert!(to_pattern_allows("*@example.com/*", "alice@example.com/*"));
+        assert!(to_pattern_allows(
+            "*@example.com/*",
+            "alice@example.com/web"
+        ));
+        assert!(!to_pattern_allows("*@example.com/*", "alice@example.com"));
+        assert!(!to_pattern_allows("*@example.com/*", "example.com"));
+        assert!(!to_pattern_allows("*@example.com/*", "*@sub.example.com/*"));
+        assert!(!to_pattern_allows("alice@example.com/*", "*@example.com/*"));
+
+        // Omitted-`to` (`""`) subsumption.
+        assert!(to_pattern_allows("*", ""));
+        assert!(to_pattern_allows("", ""));
+        assert!(!to_pattern_allows("example.com", ""));
+        assert!(!to_pattern_allows("*.example.com", ""));
+        assert!(!to_pattern_allows("", "example.com"));
     }
 }

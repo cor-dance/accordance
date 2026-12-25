@@ -53,7 +53,7 @@ fn spawn_server(
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
             let server = RouterServer::bind(config).await.unwrap();
-            let _ = addr_tx.send(server.local_addr());
+            let _ = addr_tx.send(server.local_addr().expect("TCP test server must bind"));
             let _ = server.run(shutdown_rx).await;
         });
     });
@@ -179,7 +179,7 @@ fn unix_socket_peercred_acl_and_interests_ack() {
         assert_eq!(kind, "interests-ack");
         assert_eq!(id.as_deref(), Some("bind-1"));
 
-        // Unauthorized domain with id -> <error id="bind-2" type="auth"><forbidden/></error>.
+        // Unauthorized domain with id -> <error xmlns="urn:xmpp:interest:0" id="bind-2" type="auth"><forbidden/></error>.
         edge.send_interests_with_id(
             Some("bind-2"),
             InterestMode::Add,
@@ -188,6 +188,11 @@ fn unix_socket_peercred_acl_and_interests_ack() {
         .await
         .unwrap();
         let err_frame = recv_frame_bytes(&mut edge).await;
+        let err_xml = String::from_utf8(err_frame.clone()).unwrap();
+        assert!(
+            err_xml.contains("xmlns=\"urn:xmpp:interest:0\""),
+            "control error must be namespaced in interest NS; got: {err_xml}"
+        );
         let (kind, etype, cond, _, _) = decode_as_summary(&err_frame, &ns, &exi_cfg);
         assert_eq!(kind, "control-error");
         assert_eq!(etype.as_deref(), Some("auth"));
@@ -310,6 +315,20 @@ fn mixed_xml_and_exi_peers_hairpin_and_wildcard_fallback() {
         assert_eq!(id.as_deref(), Some("hp-1"));
         assert_eq!(to.as_deref(), Some("bob@example.com/desk"));
 
+        // Client-to-client <ping/> to Bob must NOT be hijacked by server ping service (to="example.com").
+        edge.send_stanza_xml(
+            br#"<iq xmlns="jabber:client" type="get" id="c2c-ping" to="bob@example.com/desk" from="alice@example.com/web"><ping xmlns="urn:xmpp:ping"/></iq>"#,
+        )
+        .await
+        .unwrap();
+        let c2c_req = recv_frame_bytes(&mut edge).await;
+        let (kind, id, stype, to, stz_ns) = decode_as_summary(&c2c_req, &ns, &exi_cfg);
+        assert_eq!(kind, "iq");
+        assert_eq!(id.as_deref(), Some("c2c-ping"));
+        assert_eq!(stype.as_deref(), Some("get"));
+        assert_eq!(to.as_deref(), Some("bob@example.com/desk"));
+        assert_eq!(stz_ns.as_deref(), Some(JABBER_CLIENT_NS));
+
         // Resource-wildcard fallback: message to disconnected full JID hits alice@example.com/*.
         edge.send_stanza_xml(
             br#"<message xmlns="jabber:client" type="chat" id="fb-1" to="alice@example.com/gone" from="bob@example.com/desk"><body>fallback</body></message>"#,
@@ -322,9 +341,10 @@ fn mixed_xml_and_exi_peers_hairpin_and_wildcard_fallback() {
         assert_eq!(id.as_deref(), Some("fb-1"));
         assert_eq!(to.as_deref(), Some("alice@example.com/gone"));
 
-        // IQ to disconnected full JID must NOT hit message-only wildcard; returns jabber:client service-unavailable.
+        // <ping/> IQ to disconnected full JID must NOT match server ping (to="example.com")
+        // or message-only wildcard; returns jabber:client service-unavailable.
         edge.send_stanza_xml(
-            br#"<iq xmlns="jabber:client" type="get" id="fb-iq" to="alice@example.com/gone" from="bob@example.com/desk"><query xmlns="urn:xmpp:other"/></iq>"#,
+            br#"<iq xmlns="jabber:client" type="get" id="fb-iq" to="alice@example.com/gone" from="bob@example.com/desk"><ping xmlns="urn:xmpp:ping"/></iq>"#,
         )
         .await
         .unwrap();
@@ -489,4 +509,165 @@ fn multi_worker_broadcast_iq_collision_and_incremental_remove() {
 
     let _ = shutdown.send(());
     handle.join().unwrap();
+}
+
+#[test]
+fn omitted_to_presence_and_duplicate_add_dedup() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let cfg = ServerConfig::plain_tcp("example.com", "127.0.0.1:0".parse().unwrap());
+    let (addr, shutdown, handle) = spawn_server(cfg);
+
+    rt.block_on(async {
+        let ns = ProtocolNamespaces::default();
+        let exi_cfg = ExiCodecConfig::default();
+
+        let mut presence_svc =
+            PeerClient::connect_tcp(addr, WireEncoding::Xml, ns.clone(), exi_cfg.clone())
+                .await
+                .unwrap();
+        presence_svc
+            .open_with_options(
+                "example.com",
+                Some("presence.internal"),
+                Some(PeerMode::Peer),
+                Some(WireEncoding::Xml),
+            )
+            .await
+            .unwrap();
+        let _ = recv_frame_bytes(&mut presence_svc).await;
+        presence_svc
+            .send_interests_with_id(
+                Some("p-reg"),
+                InterestMode::Replace,
+                &[Interest::default().with_kind("presence").with_to("")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            decode_as_summary(&recv_frame_bytes(&mut presence_svc).await, &ns, &exi_cfg).0,
+            "interests-ack"
+        );
+
+        let mut edge =
+            PeerClient::connect_tcp(addr, WireEncoding::Xml, ns.clone(), exi_cfg.clone())
+                .await
+                .unwrap();
+        edge.open_with_options(
+            "example.com",
+            Some("edge.internal"),
+            Some(PeerMode::Peer),
+            Some(WireEncoding::Xml),
+        )
+        .await
+        .unwrap();
+        let _ = recv_frame_bytes(&mut edge).await;
+
+        let bare_bcast = Interest::default()
+            .with_kind("message")
+            .with_to("alice@example.com")
+            .with_affinity(InterestAffinity::Broadcast);
+        // Send identical broadcast add twice — router must deduplicate.
+        edge.send_interests_with_id(
+            Some("b1"),
+            InterestMode::Add,
+            &[
+                Interest::default().with_to("bob@example.com/desk"),
+                bare_bcast.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+        let _ = recv_frame_bytes(&mut edge).await;
+        edge.send_interests_with_id(Some("b2"), InterestMode::Add, &[bare_bcast])
+            .await
+            .unwrap();
+        let _ = recv_frame_bytes(&mut edge).await;
+
+        // Omitted-to broadcast <presence/> routes to presence_svc (to="").
+        edge.send_stanza_xml(
+            br#"<presence xmlns="jabber:client" id="pr-1" from="alice@example.com/web"><show>chat</show></presence>"#,
+        )
+        .await
+        .unwrap();
+        let pr = decode_as_summary(&recv_frame_bytes(&mut presence_svc).await, &ns, &exi_cfg);
+        assert_eq!(pr.0, "presence");
+        assert_eq!(pr.1.as_deref(), Some("pr-1"));
+        assert_eq!(pr.3, None);
+
+        // Directed <presence/> routes to Bob, NOT presence_svc.
+        edge.send_stanza_xml(
+            br#"<presence xmlns="jabber:client" id="pr-2" to="bob@example.com/desk" from="alice@example.com/web"/>"#,
+        )
+        .await
+        .unwrap();
+        let dir = decode_as_summary(&recv_frame_bytes(&mut edge).await, &ns, &exi_cfg);
+        assert_eq!(dir.0, "presence");
+        assert_eq!(dir.1.as_deref(), Some("pr-2"));
+        assert_eq!(dir.3.as_deref(), Some("bob@example.com/desk"));
+
+        // Bare-JID broadcast message arrives EXACTLY ONCE on edge (no duplicate delivery).
+        edge.send_stanza_xml(
+            br#"<message xmlns="jabber:client" type="chat" id="dd-1" to="alice@example.com" from="bob@example.com/desk"><body>once</body></message>"#,
+        )
+        .await
+        .unwrap();
+        let m1 = decode_as_summary(&recv_frame_bytes(&mut edge).await, &ns, &exi_cfg);
+        assert_eq!(m1.1.as_deref(), Some("dd-1"));
+        let dup = tokio::time::timeout(Duration::from_millis(80), edge.recv_raw()).await;
+        assert!(dup.is_err(), "duplicate add must not cause duplicate broadcast delivery");
+    });
+
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_only_mode_does_not_bind_tcp() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let sock_path = temp_socket_path("unix-only");
+    let (local_tx, local_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let cfg = ServerConfig::unix_only("example.com", &sock_path, Some(0o600));
+
+    let handle = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async move {
+            let server = RouterServer::bind(cfg).await.unwrap();
+            let _ = local_tx.send(server.local_addr());
+            let _ = server.run(shutdown_rx).await;
+        });
+    });
+
+    assert_eq!(local_rx.blocking_recv().unwrap(), None);
+
+    rt.block_on(async {
+        let ns = ProtocolNamespaces::default();
+        let exi_cfg = ExiCodecConfig::default();
+        let mut client =
+            PeerClient::connect_unix(&sock_path, WireEncoding::Xml, ns.clone(), exi_cfg.clone())
+                .await
+                .unwrap();
+        client
+            .open_with_options(
+                "example.com",
+                Some("mod-xmpp.internal"),
+                Some(PeerMode::Peer),
+                Some(WireEncoding::Xml),
+            )
+            .await
+            .unwrap();
+        let ack = recv_frame_bytes(&mut client).await;
+        assert_eq!(decode_as_summary(&ack, &ns, &exi_cfg).0, "open");
+        client.close().await.unwrap();
+    });
+
+    let _ = shutdown_tx.send(());
+    handle.join().unwrap();
+    assert!(!sock_path.exists());
 }

@@ -38,7 +38,7 @@ fn spawn_server(
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
             let server = RouterServer::bind(config).await.unwrap();
-            let _ = addr_tx.send(server.local_addr());
+            let _ = addr_tx.send(server.local_addr().expect("TCP test server must bind"));
             let _ = server.run(shutdown_rx).await;
         });
     });
@@ -319,7 +319,7 @@ fn mtls_tls13_and_san_acl_enforcement() {
 
     let cfg = ServerConfig {
         domain: "example.com".to_owned(),
-        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        listen_addr: Some("127.0.0.1:0".parse().unwrap()),
         unix_listen_path: None,
         unix_socket_mode: None,
         upstream_addr: None,

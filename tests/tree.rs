@@ -669,3 +669,80 @@ async fn three_level_tree_propagation_and_disconnect() {
     assert_eq!(child.interest_count(), 0);
     assert_eq!(root.interest_count(), 0);
 }
+
+#[tokio::test]
+async fn multi_router_broadcast_preserves_affinity_across_leaves() {
+    let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+    let root = Router::new(&strings, "example.com");
+    let leaf_a = Router::new(&strings, "example.com");
+    let leaf_b = Router::new(&strings, "example.com");
+    leaf_a.connect_upstream(&root).unwrap();
+    leaf_b.connect_upstream(&root).unwrap();
+
+    let hits = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+
+    // Register a non-broadcast `any` interest FIRST on leaf_a so mixed ordering
+    // cannot downgrade broadcast propagation or selection.
+    let hits_a_any = Rc::clone(&hits);
+    leaf_a
+        .register_interest(
+            leaf_a.next_owner_id(),
+            Interest::default()
+                .with_kind("message")
+                .with_to("alice@example.com")
+                .with_affinity(InterestAffinity::Any),
+            sync_handler(move |_| {
+                hits_a_any.borrow_mut().push("leaf_a_any");
+                Ok(None)
+            }),
+        )
+        .unwrap();
+
+    let hits_a_bc = Rc::clone(&hits);
+    leaf_a
+        .register_interest(
+            leaf_a.next_owner_id(),
+            Interest::default()
+                .with_kind("message")
+                .with_to("alice@example.com")
+                .with_affinity(InterestAffinity::Broadcast),
+            sync_handler(move |_| {
+                hits_a_bc.borrow_mut().push("leaf_a_bc");
+                Ok(None)
+            }),
+        )
+        .unwrap();
+
+    let hits_b_bc = Rc::clone(&hits);
+    leaf_b
+        .register_interest(
+            leaf_b.next_owner_id(),
+            Interest::default()
+                .with_kind("message")
+                .with_to("alice@example.com")
+                .with_affinity(InterestAffinity::Broadcast),
+            sync_handler(move |_| {
+                hits_b_bc.borrow_mut().push("leaf_b_bc");
+                Ok(None)
+            }),
+        )
+        .unwrap();
+
+    // Both leaf summaries advertised upstream must preserve Broadcast.
+    let root_summary = root.summary();
+    assert_eq!(root_summary.len(), 1);
+    assert_eq!(root_summary[0].affinity, InterestAffinity::Broadcast);
+
+    let msg = Stanza::message(
+        &strings,
+        Some("alice@example.com"),
+        Some("bob@example.com/phone"),
+        "chat",
+        Some("mbc-1"),
+        Some("hello everywhere"),
+    )
+    .unwrap();
+    root.dispatch(msg).await.unwrap();
+
+    assert_eq!(*hits.borrow(), vec!["leaf_a_any", "leaf_a_bc", "leaf_b_bc"]);
+}

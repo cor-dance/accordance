@@ -340,6 +340,29 @@ impl<T> InterestIndex<T> {
         Ok(id)
     }
 
+    /// Insert an `(owner, interest)` entry, or update its target handle in place
+    /// if an identical `(owner, interest)` entry is already indexed.
+    pub fn insert_or_update(
+        &mut self,
+        owner: OwnerId,
+        interest: Interest,
+        target: T,
+    ) -> Result<EntryId, IndexError> {
+        let bucket_key = (interest.kind.clone(), interest.payload.clone());
+        if let Some(ids) = self.buckets.get(&bucket_key) {
+            for &id in ids {
+                if let Some(entry) = self.entries.get_mut(&id)
+                    && entry.owner == owner
+                    && entry.interest == interest
+                {
+                    entry.target = target;
+                    return Ok(id);
+                }
+            }
+        }
+        self.insert(owner, interest, target)
+    }
+
     /// Remove all entries owned by `owner`. Returns the number of entries removed.
     pub fn remove_owner(&mut self, owner: OwnerId) -> usize {
         let mut removed = HashSet::new();

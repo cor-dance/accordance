@@ -326,6 +326,7 @@ impl Interest {
             || self.stanza_type == "*"
             || self.to == "*"
             || self.to.starts_with("*.")
+            || self.to.starts_with("*@")
             || self.to.ends_with("/*")
             || self.payload == "*"
             || self.payload.ends_with("}*")
@@ -345,30 +346,39 @@ impl Interest {
     }
 
     /// Specificity tuple ordering (higher tuple wins):
-    /// `(priority, kind_rank, to_rank, payload_rank, type_rank, xpath_rank)`.
+    /// `(priority, to_rank, kind_rank, payload_rank, type_rank, xpath_rank)`.
+    ///
+    /// Addressing (`to_rank`) outranks `kind_rank` so a client resource route
+    /// using `kind="*"` is never hijacked by a server-level `iq` service.
     ///
     /// `to_rank`:
-    /// - `0`: `"*"`
-    /// - `1`: `"*.domain"`
-    /// - `2`: domain-only (`"example.com"`)
-    /// - `3`: resource wildcard (`"alice@example.com/*"`)
-    /// - `4`: exact bare JID (`"alice@example.com"`)
-    /// - `5`: exact full JID (`"alice@example.com/web"`)
+    /// - `0`: `"*"` (any JID, including omitted `to`)
+    /// - `1`: `"*.domain"` (domain and subdomains)
+    /// - `2`: `"*@domain/*"` (any full user JID in exact domain)
+    /// - `3`: `"*@domain"` (any bare user JID in exact domain)
+    /// - `4`: `"local@domain/*"` (any full JID for user)
+    /// - `5`: `""` (omitted `to` only) or exact domain (`"example.com"`)
+    /// - `6`: exact bare JID (`"alice@example.com"`)
+    /// - `7`: exact full JID (`"alice@example.com/web"`)
     pub fn specificity(&self) -> Specificity {
-        let kind_rank = if self.kind == "*" { 0 } else { 1 };
         let to_rank = if self.to == "*" {
             0
         } else if self.to.starts_with("*.") {
             1
+        } else if self.to.starts_with("*@") {
+            if self.to.ends_with("/*") { 2 } else { 3 }
         } else if self.to.ends_with("/*") {
-            3
-        } else if self.to.contains('/') {
-            5
-        } else if self.to.contains('@') {
             4
+        } else if self.to.is_empty() {
+            5
+        } else if self.to.contains('/') {
+            7
+        } else if self.to.contains('@') {
+            6
         } else {
-            2
+            5
         };
+        let kind_rank = if self.kind == "*" { 0 } else { 1 };
         let payload_rank = if self.payload == "*" {
             0
         } else if self.payload.ends_with("}*") || self.payload.ends_with("*}") {
@@ -380,8 +390,8 @@ impl Interest {
         let xpath_rank = if self.xpath.is_some() { 1 } else { 0 };
         (
             self.priority,
-            kind_rank,
             to_rank,
+            kind_rank,
             payload_rank,
             type_rank,
             xpath_rank,
@@ -396,7 +406,11 @@ impl Interest {
         if self.stanza_type != "*" && stanza.stanza_type() != Some(self.stanza_type.as_str()) {
             return false;
         }
-        if self.to != "*" {
+        if self.to.is_empty() {
+            if stanza.to_raw().is_some() {
+                return false;
+            }
+        } else if self.to != "*" {
             match stanza.to() {
                 Some(to) if to.matches(&self.to) => {}
                 _ => return false,
@@ -445,11 +459,13 @@ pub fn match_payload(actual: &str, pattern: &str) -> bool {
 
 /// Merge overlapping interests sharing a [`SummaryKey`] for upstream propagation.
 ///
-/// Preserves first-seen key order, collapses `affinity` to [`InterestAffinity::Any`],
-/// selects the maximum `priority`, and computes the deduplicated union of
-/// `features` and `identities`.
+/// Preserves first-seen key order, preserves [`InterestAffinity::Broadcast`] if any
+/// interest in the group requests it (collapsing other affinities to
+/// [`InterestAffinity::Any`]), selects the maximum `priority`, and computes the
+/// deduplicated union of `features` and `identities`.
 pub fn summarize_interests<'a>(interests: impl IntoIterator<Item = &'a Interest>) -> Vec<Interest> {
     struct Accum {
+        affinity: InterestAffinity,
         priority: i32,
         features: Vec<String>,
         seen_features: HashSet<String>,
@@ -464,6 +480,9 @@ pub fn summarize_interests<'a>(interests: impl IntoIterator<Item = &'a Interest>
     for item in interests {
         let key = item.summary_key();
         if let Some(acc) = grouped.get_mut(&key) {
+            if item.affinity == InterestAffinity::Broadcast {
+                acc.affinity = InterestAffinity::Broadcast;
+            }
             if item.priority > acc.priority {
                 acc.priority = item.priority;
             }
@@ -492,10 +511,16 @@ pub fn summarize_interests<'a>(interests: impl IntoIterator<Item = &'a Interest>
                     identities.push(ident.clone());
                 }
             }
+            let affinity = if item.affinity == InterestAffinity::Broadcast {
+                InterestAffinity::Broadcast
+            } else {
+                InterestAffinity::Any
+            };
             order.push(key.clone());
             grouped.insert(
                 key,
                 Accum {
+                    affinity,
                     priority: item.priority,
                     features,
                     seen_features,
@@ -519,7 +544,7 @@ pub fn summarize_interests<'a>(interests: impl IntoIterator<Item = &'a Interest>
                 xpath: acc.template.xpath,
                 namespaces: acc.template.namespaces,
                 role: acc.template.role,
-                affinity: InterestAffinity::Any,
+                affinity: acc.affinity,
                 priority: acc.priority,
                 features: acc.features,
                 identities: acc.identities,
@@ -929,5 +954,109 @@ mod tests {
         assert!(match_payload("{urn:xmpp:ping}ping", "{urn:xmpp:ping}*"));
         assert!(!match_payload("{urn:xmpp:other}ping", "{urn:xmpp:ping}*"));
         assert!(!match_payload("body", "{urn:xmpp:ping}*"));
+    }
+
+    #[test]
+    fn to_rank_outranks_kind_rank() {
+        let client_wildcard_kind = Interest::default()
+            .with_kind("*")
+            .with_to("bob@example.com/web");
+        let server_ping = Interest::default()
+            .with_kind("iq")
+            .with_type("get")
+            .with_to("example.com")
+            .with_payload("{urn:xmpp:ping}ping");
+        assert!(client_wildcard_kind.specificity() > server_ping.specificity());
+
+        // Ordering across the full to_rank ladder.
+        let ordered = [
+            "*",
+            "*.example.com",
+            "*@example.com/*",
+            "*@example.com",
+            "alice@example.com/*",
+            "example.com",
+            "alice@example.com",
+            "alice@example.com/web",
+        ];
+        for pair in ordered.windows(2) {
+            let lo = Interest::default().with_to(pair[0]);
+            let hi = Interest::default().with_to(pair[1]);
+            assert!(
+                hi.specificity() > lo.specificity(),
+                "expected {:?} > {:?}",
+                pair[1],
+                pair[0]
+            );
+        }
+        assert!(
+            Interest::default().with_to("").specificity()
+                > Interest::default().with_to("*").specificity()
+        );
+        assert!(Interest::default().with_to("*@example.com").is_wildcard());
+        assert!(Interest::default().with_to("*@example.com/*").is_wildcard());
+        assert!(
+            !Interest::default()
+                .with_kind("presence")
+                .with_type("available")
+                .with_to("")
+                .with_payload("x")
+                .is_wildcard()
+        );
+    }
+
+    #[test]
+    fn omitted_to_matching() {
+        let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+        let broadcast_presence = Stanza::presence(
+            &strings,
+            None,
+            Some("alice@example.com/web"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let directed_presence = Stanza::presence(
+            &strings,
+            Some("bob@example.com"),
+            Some("alice@example.com/web"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let omitted_rule = Interest::default().with_kind("presence").with_to("");
+        assert!(omitted_rule.matches_envelope(&broadcast_presence));
+        assert!(!omitted_rule.matches_envelope(&directed_presence));
+
+        // Wildcard `*` still matches both omitted and explicit `to`.
+        let any_presence = Interest::default().with_kind("presence").with_to("*");
+        assert!(any_presence.matches_envelope(&broadcast_presence));
+        assert!(any_presence.matches_envelope(&directed_presence));
+    }
+
+    #[test]
+    fn summarize_preserves_broadcast_affinity() {
+        let bcast = Interest::default()
+            .with_kind("message")
+            .with_to("alice@example.com")
+            .with_affinity(InterestAffinity::Broadcast);
+        let any = Interest::default()
+            .with_kind("message")
+            .with_to("alice@example.com")
+            .with_affinity(InterestAffinity::Any);
+
+        // Broadcast first or second must always yield Broadcast in the summary.
+        let s1 = summarize_interests([&any, &bcast]);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].affinity, InterestAffinity::Broadcast);
+
+        let s2 = summarize_interests([&bcast, &any]);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].affinity, InterestAffinity::Broadcast);
     }
 }

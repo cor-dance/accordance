@@ -109,7 +109,7 @@ USAGE:
 OPTIONS:
     --config <PATH>           TOML configuration file
     --domain <DOMAIN>         Primary domain served (default: example.com)
-    --listen <ADDR>           Listen socket address (default: 127.0.0.1:5347)
+    --listen <ADDR|none>      TCP listen address, or 'none' for Unix-only (default: 127.0.0.1:5347 unless --listen-unix is set)
     --listen-unix <PATH>      Optional Unix domain socket path for local edges
     --unix-mode <OCTAL>       Optional Unix socket permissions (e.g. 0660)
     --upstream <ADDR>         Optional upstream parent router address
@@ -144,13 +144,27 @@ fn build_server_config(cli: CliArgs) -> Result<ServerConfig, String> {
         .domain
         .or(file_cfg.domain)
         .unwrap_or_else(|| "example.com".to_owned());
-    let listen_raw = cli
-        .listen
-        .or(file_cfg.listen)
-        .unwrap_or_else(|| "127.0.0.1:5347".to_owned());
-    let listen_addr: SocketAddr = listen_raw
-        .parse()
-        .map_err(|e| format!("invalid listen address {listen_raw:?}: {e}"))?;
+    let unix_listen_path = cli.listen_unix.or(file_cfg.listen_unix);
+    let unix_socket_mode = match cli.unix_mode.or(file_cfg.unix_mode) {
+        Some(raw) => {
+            let trimmed = raw.trim().trim_start_matches("0o");
+            Some(
+                u32::from_str_radix(trimmed, 8)
+                    .map_err(|e| format!("invalid octal unix_mode {raw:?}: {e}"))?,
+            )
+        }
+        None => None,
+    };
+
+    let listen_addr: Option<SocketAddr> = match cli.listen.or(file_cfg.listen) {
+        Some(raw) if raw.trim().eq_ignore_ascii_case("none") => None,
+        Some(raw) => Some(
+            raw.parse()
+                .map_err(|e| format!("invalid listen address {raw:?}: {e}"))?,
+        ),
+        None if unix_listen_path.is_some() => None,
+        None => Some("127.0.0.1:5347".parse().expect("valid default socket addr")),
+    };
 
     let upstream_addr = match cli.upstream.or(file_cfg.upstream) {
         Some(raw) => Some(
@@ -199,18 +213,6 @@ fn build_server_config(cli: CliArgs) -> Result<ServerConfig, String> {
         Some(policy) => policy,
         None if tls.is_some() => AclPolicy::from_rules(Vec::new()),
         None => AclPolicy::allow_all(),
-    };
-
-    let unix_listen_path = cli.listen_unix.or(file_cfg.listen_unix);
-    let unix_socket_mode = match cli.unix_mode.or(file_cfg.unix_mode) {
-        Some(raw) => {
-            let trimmed = raw.trim().trim_start_matches("0o");
-            Some(
-                u32::from_str_radix(trimmed, 8)
-                    .map_err(|e| format!("invalid octal unix_mode {raw:?}: {e}"))?,
-            )
-        }
-        None => None,
     };
 
     Ok(ServerConfig {
@@ -266,7 +268,7 @@ fn main() {
         let server = RouterServer::bind(cfg).await?;
         tracing::info!(
             domain = %domain,
-            addr = %server.local_addr(),
+            addr = ?server.local_addr(),
             unix = ?unix_path,
             encoding = %encoding,
             mtls,
