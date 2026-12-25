@@ -362,6 +362,33 @@ impl<T> InterestIndex<T> {
         removed.len()
     }
 
+    /// Remove only entries owned by `owner` whose [`Interest`] equals an item in `to_remove`.
+    ///
+    /// Returns the number of entries removed without recompiling remaining entries.
+    pub fn remove_matching(&mut self, owner: OwnerId, to_remove: &[Interest]) -> usize {
+        if to_remove.is_empty() {
+            return 0;
+        }
+        let mut removed = HashSet::new();
+        self.entries.retain(|id, entry| {
+            if entry.owner == owner && to_remove.contains(&entry.interest) {
+                removed.insert(*id);
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            return 0;
+        }
+        self.order.retain(|id| !removed.contains(id));
+        self.buckets.retain(|_, ids| {
+            ids.retain(|id| !removed.contains(id));
+            !ids.is_empty()
+        });
+        removed.len()
+    }
+
     /// Atomically validate/compile all new entries and replace `owner`'s set.
     ///
     /// If any new interest has an invalid or disallowed XPath guard, the

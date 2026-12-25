@@ -283,6 +283,42 @@ impl<'g> Router<'g> {
         Ok(ids)
     }
 
+    /// Incrementally add interests owned by `owner` and trigger at most one upstream sync.
+    ///
+    /// Existing interests owned by `owner` are not recompiled.
+    pub fn add_owner_interests(
+        &self,
+        owner: OwnerId,
+        entries: Vec<(Interest, StanzaHandler<'g>)>,
+    ) -> Result<Vec<EntryId>, IndexError> {
+        let mut ids = Vec::with_capacity(entries.len());
+        {
+            let mut st = self.inner.borrow_mut();
+            for (interest, handler) in entries {
+                ids.push(st.index.insert(owner, interest, handler)?);
+            }
+        }
+        if !ids.is_empty() {
+            self.sync_upstream();
+        }
+        Ok(ids)
+    }
+
+    /// Incrementally remove interests owned by `owner` matching `to_remove`.
+    ///
+    /// Triggers at most one upstream sync without recompiling remaining entries.
+    pub fn remove_owner_interests(&self, owner: OwnerId, to_remove: &[Interest]) -> usize {
+        let removed = self
+            .inner
+            .borrow_mut()
+            .index
+            .remove_matching(owner, to_remove);
+        if removed > 0 {
+            self.sync_upstream();
+        }
+        removed
+    }
+
     /// Remove all interests owned by `owner` and sync upstream if changed.
     pub fn unregister_owner(&self, owner: OwnerId) -> usize {
         let removed = self.inner.borrow_mut().index.remove_owner(owner);
@@ -624,12 +660,13 @@ impl<'g> Router<'g> {
 
             // Keep a minimal error template only when this is an IQ request.
             let error_template = if current.is_iq_request() {
-                Some((
-                    current.id().map(str::to_owned),
-                    current.from_raw().map(str::to_owned),
-                    current.to_raw().map(str::to_owned),
-                    current.kind(),
-                ))
+                Some(ErrorTemplate {
+                    id: current.id().map(str::to_owned),
+                    from: current.from_raw().map(str::to_owned),
+                    to: current.to_raw().map(str::to_owned),
+                    kind: current.kind(),
+                    namespace: current.namespace().to_owned(),
+                })
             } else {
                 None
             };
@@ -753,28 +790,34 @@ pub fn blake2b_32(data: &[u8]) -> u32 {
     u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
 }
 
+struct ErrorTemplate {
+    id: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    kind: crate::stanza::StanzaKind,
+    namespace: String,
+}
+
 fn build_error_from_template<'g>(
     strings: &'g GlobalStrings,
-    tmpl: &(
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        crate::stanza::StanzaKind,
-    ),
+    tmpl: &ErrorTemplate,
     err: &StanzaError,
 ) -> Result<Stanza<'g>, StanzaCodecError> {
-    let (id, from, to, kind) = tmpl;
     let mut doc = exi::dom::Document::new(strings);
-    let root = doc.new_element(kind.as_str())?;
+    let root = if tmpl.namespace.is_empty() {
+        doc.new_element(tmpl.kind.as_str())?
+    } else {
+        doc.new_element((tmpl.namespace.as_str(), tmpl.kind.as_str()))?
+    };
     doc.set_root(root)?;
     doc.set_attribute(root, "type", "error")?;
-    if let Some(id) = id {
+    if let Some(id) = &tmpl.id {
         doc.set_attribute(root, "id", id)?;
     }
-    if let Some(frm) = from {
+    if let Some(frm) = &tmpl.from {
         doc.set_attribute(root, "to", frm)?;
     }
-    if let Some(to) = to {
+    if let Some(to) = &tmpl.to {
         doc.set_attribute(root, "from", to)?;
     }
     let err_el = err.to_element(&mut doc)?;

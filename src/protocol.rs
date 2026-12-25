@@ -35,6 +35,12 @@ pub const DISCO_INFO_NS: &str = "http://jabber.org/protocol/disco#info";
 /// XEP-0030 Service Discovery items namespace.
 pub const DISCO_ITEMS_NS: &str = "http://jabber.org/protocol/disco#items";
 
+/// RFC 6120 client-to-server stanza content namespace.
+pub const JABBER_CLIENT_NS: &str = "jabber:client";
+
+/// RFC 6120 server-to-server stanza content namespace.
+pub const JABBER_SERVER_NS: &str = "jabber:server";
+
 /// RFC 6120 / RFC 7590 `id-on-xmppAddr` SubjectAltName OID.
 pub const XMPP_ADDR_OID: &str = "1.3.6.1.5.5.7.8.5";
 

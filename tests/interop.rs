@@ -320,6 +320,8 @@ fn mtls_tls13_and_san_acl_enforcement() {
     let cfg = ServerConfig {
         domain: "example.com".to_owned(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        unix_listen_path: None,
+        unix_socket_mode: None,
         upstream_addr: None,
         upstream_server_name: None,
         max_frame_size: accordance::DEFAULT_MAX_FRAME_SIZE,

@@ -20,6 +20,8 @@ use tracing_subscriber::EnvFilter;
 struct FileConfig {
     domain: Option<String>,
     listen: Option<String>,
+    listen_unix: Option<PathBuf>,
+    unix_mode: Option<String>,
     upstream: Option<String>,
     upstream_sni: Option<String>,
     max_frame_size: Option<usize>,
@@ -35,6 +37,8 @@ struct CliArgs {
     config: Option<PathBuf>,
     domain: Option<String>,
     listen: Option<String>,
+    listen_unix: Option<PathBuf>,
+    unix_mode: Option<String>,
     upstream: Option<String>,
     upstream_sni: Option<String>,
     max_frame_size: Option<usize>,
@@ -67,6 +71,8 @@ fn parse_args() -> Result<CliArgs, String> {
             "--config" => cli.config = Some(PathBuf::from(need("--config")?)),
             "--domain" => cli.domain = Some(need("--domain")?),
             "--listen" => cli.listen = Some(need("--listen")?),
+            "--listen-unix" => cli.listen_unix = Some(PathBuf::from(need("--listen-unix")?)),
+            "--unix-mode" => cli.unix_mode = Some(need("--unix-mode")?),
             "--upstream" => cli.upstream = Some(need("--upstream")?),
             "--upstream-sni" => cli.upstream_sni = Some(need("--upstream-sni")?),
             "--max-frame-size" => {
@@ -104,6 +110,8 @@ OPTIONS:
     --config <PATH>           TOML configuration file
     --domain <DOMAIN>         Primary domain served (default: example.com)
     --listen <ADDR>           Listen socket address (default: 127.0.0.1:5347)
+    --listen-unix <PATH>      Optional Unix domain socket path for local edges
+    --unix-mode <OCTAL>       Optional Unix socket permissions (e.g. 0660)
     --upstream <ADDR>         Optional upstream parent router address
     --upstream-sni <NAME>     Optional TLS server name for upstream connection
     --encoding <xml|exi>      Outbound wire encoding (default: xml)
@@ -193,9 +201,23 @@ fn build_server_config(cli: CliArgs) -> Result<ServerConfig, String> {
         None => AclPolicy::allow_all(),
     };
 
+    let unix_listen_path = cli.listen_unix.or(file_cfg.listen_unix);
+    let unix_socket_mode = match cli.unix_mode.or(file_cfg.unix_mode) {
+        Some(raw) => {
+            let trimmed = raw.trim().trim_start_matches("0o");
+            Some(
+                u32::from_str_radix(trimmed, 8)
+                    .map_err(|e| format!("invalid octal unix_mode {raw:?}: {e}"))?,
+            )
+        }
+        None => None,
+    };
+
     Ok(ServerConfig {
         domain,
         listen_addr,
+        unix_listen_path,
+        unix_socket_mode,
         upstream_addr,
         upstream_server_name,
         max_frame_size,
@@ -240,10 +262,12 @@ fn main() {
         let domain = cfg.domain.clone();
         let encoding = cfg.encoding;
         let mtls = cfg.tls.is_some();
+        let unix_path = cfg.unix_listen_path.clone();
         let server = RouterServer::bind(cfg).await?;
         tracing::info!(
             domain = %domain,
             addr = %server.local_addr(),
+            unix = ?unix_path,
             encoding = %encoding,
             mtls,
             "accordance router listening"
@@ -251,7 +275,20 @@ fn main() {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigterm =
+                    signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
             tracing::info!("shutdown signal received");
             let _ = shutdown_tx.send(());
         });

@@ -326,6 +326,7 @@ impl Interest {
             || self.stanza_type == "*"
             || self.to == "*"
             || self.to.starts_with("*.")
+            || self.to.ends_with("/*")
             || self.payload == "*"
             || self.payload.ends_with("}*")
     }
@@ -343,14 +344,28 @@ impl Interest {
         }
     }
 
-    /// Specificity tuple matching `cordance`'s ordering:
+    /// Specificity tuple ordering (higher tuple wins):
     /// `(priority, kind_rank, to_rank, payload_rank, type_rank, xpath_rank)`.
+    ///
+    /// `to_rank`:
+    /// - `0`: `"*"`
+    /// - `1`: `"*.domain"`
+    /// - `2`: domain-only (`"example.com"`)
+    /// - `3`: resource wildcard (`"alice@example.com/*"`)
+    /// - `4`: exact bare JID (`"alice@example.com"`)
+    /// - `5`: exact full JID (`"alice@example.com/web"`)
     pub fn specificity(&self) -> Specificity {
         let kind_rank = if self.kind == "*" { 0 } else { 1 };
         let to_rank = if self.to == "*" {
             0
         } else if self.to.starts_with("*.") {
             1
+        } else if self.to.ends_with("/*") {
+            3
+        } else if self.to.contains('/') {
+            5
+        } else if self.to.contains('@') {
+            4
         } else {
             2
         };
@@ -541,6 +556,14 @@ impl From<exi::Error> for InterestCodecError {
     }
 }
 
+/// Decoded `<interests/>` wire control envelope with optional correlation `id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterestsEnvelope {
+    pub id: Option<String>,
+    pub mode: InterestMode,
+    pub interests: Vec<Interest>,
+}
+
 /// Encode an `<interests/>` control message into an [`exi::dom::Document`].
 pub fn encode_interests_doc<'g>(
     strings: &'g GlobalStrings,
@@ -548,10 +571,24 @@ pub fn encode_interests_doc<'g>(
     mode: InterestMode,
     interests: &[Interest],
 ) -> Result<Document<'g>, InterestCodecError> {
+    encode_interests_doc_with_id(strings, interest_ns, None, mode, interests)
+}
+
+/// Encode an `<interests/>` control message with an optional correlation `id`.
+pub fn encode_interests_doc_with_id<'g>(
+    strings: &'g GlobalStrings,
+    interest_ns: &str,
+    id: Option<&str>,
+    mode: InterestMode,
+    interests: &[Interest],
+) -> Result<Document<'g>, InterestCodecError> {
     let mut doc = Document::new(strings);
     let root = doc.new_element((interest_ns, "interests"))?;
     doc.set_root(root)?;
     doc.set_attribute(root, "mode", mode.as_str())?;
+    if let Some(id) = id {
+        doc.set_attribute(root, "id", id)?;
+    }
 
     for item in interests {
         let el = doc.new_element((interest_ns, "interest"))?;
@@ -601,11 +638,33 @@ pub fn encode_interests_doc<'g>(
     Ok(doc)
 }
 
+/// Encode an `<interests-ack id="..."/>` acknowledgement document.
+pub fn encode_interests_ack_doc<'g>(
+    strings: &'g GlobalStrings,
+    interest_ns: &str,
+    id: &str,
+) -> Result<Document<'g>, InterestCodecError> {
+    let mut doc = Document::new(strings);
+    let root = doc.new_element((interest_ns, "interests-ack"))?;
+    doc.set_root(root)?;
+    doc.set_attribute(root, "id", id)?;
+    Ok(doc)
+}
+
 /// Decode an `<interests/>` control message from an [`exi::dom::Document`].
 pub fn decode_interests_doc(
     doc: &Document<'_>,
     namespaces: &ProtocolNamespaces,
 ) -> Result<(InterestMode, Vec<Interest>), InterestCodecError> {
+    let env = decode_interests_envelope(doc, namespaces)?;
+    Ok((env.mode, env.interests))
+}
+
+/// Decode an `<interests/>` control message preserving its optional correlation `id`.
+pub fn decode_interests_envelope(
+    doc: &Document<'_>,
+    namespaces: &ProtocolNamespaces,
+) -> Result<InterestsEnvelope, InterestCodecError> {
     let root = doc
         .root()
         .ok_or_else(|| InterestCodecError::InvalidElement("empty interests document".to_owned()))?;
@@ -620,6 +679,7 @@ pub fn decode_interests_doc(
         )));
     }
 
+    let id = doc.attribute_str(root, "id").map(str::to_owned);
     let mode = match doc.attribute(root, "mode") {
         Some(raw) => {
             InterestMode::from_str(&raw).map_err(|_| InterestCodecError::InvalidAttribute {
@@ -630,7 +690,7 @@ pub fn decode_interests_doc(
         None => InterestMode::Replace,
     };
 
-    let mut result = Vec::new();
+    let mut interests = Vec::new();
     for child in doc.children(root) {
         if doc.kind(child) != NodeKind::Element {
             continue;
@@ -641,10 +701,14 @@ pub fn decode_interests_doc(
         if cname.local_name() != "interest" || !namespaces.is_interest_ns(cname.uri()) {
             continue;
         }
-        result.push(decode_single_interest(doc, child, namespaces)?);
+        interests.push(decode_single_interest(doc, child, namespaces)?);
     }
 
-    Ok((mode, result))
+    Ok(InterestsEnvelope {
+        id,
+        mode,
+        interests,
+    })
 }
 
 fn decode_single_interest(

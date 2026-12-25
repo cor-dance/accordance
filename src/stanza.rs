@@ -415,6 +415,11 @@ impl<'g> Stanza<'g> {
         self.kind
     }
 
+    /// Namespace URI of the stanza root element (`""` if un-namespaced).
+    pub fn namespace(&self) -> &str {
+        self.doc.name(self.root).map(|n| n.uri()).unwrap_or("")
+    }
+
     /// Borrow a string root element attribute without allocating.
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.doc.attribute_str(self.root, name)
@@ -558,14 +563,19 @@ impl<'g> Stanza<'g> {
         compiled.evaluate(&ctx)
     }
 
-    /// Construct an error reply stanza swapping `from` and `to`.
+    /// Construct an error reply stanza swapping `from` and `to`, preserving root namespace.
     pub fn make_error(
         &self,
         strings: &'g GlobalStrings,
         error: &StanzaError,
     ) -> Result<Stanza<'g>, StanzaCodecError> {
+        let ns = self.namespace();
         let mut doc = Document::new(strings);
-        let root = doc.new_element(self.kind.as_str())?;
+        let root = if ns.is_empty() {
+            doc.new_element(self.kind.as_str())?
+        } else {
+            doc.new_element((ns, self.kind.as_str()))?
+        };
         doc.set_root(root)?;
         doc.set_attribute(root, "type", "error")?;
         if let Some(id) = self.id() {
@@ -586,13 +596,18 @@ impl<'g> Stanza<'g> {
         })
     }
 
-    /// Construct an IQ `type="result"` reply swapping `from` and `to`.
+    /// Construct an IQ `type="result"` reply swapping `from` and `to`, preserving root namespace.
     pub fn make_iq_result(
         &self,
         strings: &'g GlobalStrings,
     ) -> Result<Stanza<'g>, StanzaCodecError> {
+        let ns = self.namespace();
         let mut doc = Document::new(strings);
-        let root = doc.new_element("iq")?;
+        let root = if ns.is_empty() {
+            doc.new_element("iq")?
+        } else {
+            doc.new_element((ns, "iq"))?
+        };
         doc.set_root(root)?;
         doc.set_attribute(root, "type", "result")?;
         if let Some(id) = self.id() {
@@ -842,6 +857,27 @@ mod tests {
         cloned.set_attr("id", Some("100")).unwrap();
         assert_eq!(req.id(), Some("99"));
         assert_eq!(cloned.id(), Some("100"));
+    }
+
+    #[test]
+    fn preserves_jabber_client_namespace_on_replies() {
+        let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+        let req = Stanza::from_xml(
+            &strings,
+            br#"<iq xmlns="jabber:client" type="get" id="jc-1" to="example.com" from="alice@example.com/web"><ping xmlns="urn:xmpp:ping"/></iq>"#,
+        )
+        .unwrap();
+        assert_eq!(req.namespace(), crate::protocol::JABBER_CLIENT_NS);
+
+        let err = req
+            .make_error(&strings, &StanzaError::service_unavailable())
+            .unwrap();
+        assert_eq!(err.namespace(), crate::protocol::JABBER_CLIENT_NS);
+        assert!(err.to_xml().unwrap().contains(r#"xmlns="jabber:client""#));
+
+        let res = req.make_iq_result(&strings).unwrap();
+        assert_eq!(res.namespace(), crate::protocol::JABBER_CLIENT_NS);
+        assert!(res.to_xml().unwrap().contains(r#"xmlns="jabber:client""#));
     }
 
     #[test]

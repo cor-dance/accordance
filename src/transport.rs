@@ -5,7 +5,7 @@
 //! TLS 1.3 mutual TLS (`rustls`), SAN-based ACL enforcement, and async
 //! router server/client transport.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
@@ -13,7 +13,9 @@ use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use exi::dom::Document;
 use exi::grammar::{GrammarRegistry, Grammars};
@@ -26,6 +28,8 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::extensions::GeneralName;
@@ -33,7 +37,8 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::index::OwnerId;
 use crate::interest::{
-    Interest, InterestMode, InterestRole, decode_interests_doc, encode_interests_doc,
+    Interest, InterestMode, InterestRole, decode_interests_envelope, encode_interests_ack_doc,
+    encode_interests_doc_with_id,
 };
 use crate::jid::JID;
 use crate::protocol::{
@@ -154,6 +159,51 @@ impl FrameCodec for LengthPrefixedFraming {
     }
 }
 
+/// Connection role declared in `<open mode="..."/>`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerMode {
+    /// Direct microservice or C2S edge (e.g. Apache `mod_xmpp`).
+    ///
+    /// Stanzas originating on this link may hairpin back to other interests
+    /// owned by the same connection (e.g. Alice -> Bob on one multiplexed edge).
+    #[default]
+    Peer,
+    /// Downstream peer router in a router-to-router tree.
+    ///
+    /// Excludes the originating router from candidate matching to prevent loops.
+    Router,
+}
+
+impl PeerMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Peer => "peer",
+            Self::Router => "router",
+        }
+    }
+}
+
+impl fmt::Display for PeerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PeerMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "peer" => Ok(Self::Peer),
+            "router" => Ok(Self::Router),
+            other => Err(format!(
+                "unknown peer mode: {other:?} (expected 'peer' or 'router')"
+            )),
+        }
+    }
+}
+
 /// Decoded wire-level message.
 pub enum WireMessage<'g> {
     /// `<open/>` stream header.
@@ -161,14 +211,19 @@ pub enum WireMessage<'g> {
         to: Option<String>,
         from: Option<String>,
         version: Option<String>,
+        mode: Option<PeerMode>,
+        encoding: Option<WireEncoding>,
     },
     /// `<close/>` stream terminator.
     Close,
     /// `<interests/>` control announcement.
     Interests {
+        id: Option<String>,
         mode: InterestMode,
         interests: Vec<Interest>,
     },
+    /// `<interests-ack id="..."/>` control acknowledgement.
+    InterestsAck { id: String },
     /// Top-level `<error/>` control reply (e.g., ACL rejection).
     ControlError(StanzaError),
     /// Normal XMPP stanza (`<iq/>`, `<message/>`, `<presence/>`).
@@ -217,19 +272,47 @@ fn decode_wire_doc<'g>(
     let local = name.local_name();
 
     if local == "open" && namespaces.is_framing_ns(uri) {
+        let mode = doc
+            .attribute_str(root, "mode")
+            .map(|raw| {
+                PeerMode::from_str(raw)
+                    .map_err(|_| TransportError::Protocol(format!("invalid open mode: {raw:?}")))
+            })
+            .transpose()?;
+        let encoding = doc
+            .attribute_str(root, "encoding")
+            .map(|raw| {
+                WireEncoding::from_str(raw).map_err(|_| {
+                    TransportError::Protocol(format!("invalid open encoding: {raw:?}"))
+                })
+            })
+            .transpose()?;
         return Ok(WireMessage::Open {
             to: doc.attribute_str(root, "to").map(str::to_owned),
             from: doc.attribute_str(root, "from").map(str::to_owned),
             version: doc.attribute_str(root, "version").map(str::to_owned),
+            mode,
+            encoding,
         });
     }
     if local == "close" && namespaces.is_framing_ns(uri) {
         return Ok(WireMessage::Close);
     }
     if local == "interests" && namespaces.is_interest_ns(uri) {
-        let (mode, interests) = decode_interests_doc(&doc, namespaces)
+        let env = decode_interests_envelope(&doc, namespaces)
             .map_err(|err| TransportError::Protocol(err.to_string()))?;
-        return Ok(WireMessage::Interests { mode, interests });
+        return Ok(WireMessage::Interests {
+            id: env.id,
+            mode: env.mode,
+            interests: env.interests,
+        });
+    }
+    if local == "interests-ack" && namespaces.is_interest_ns(uri) {
+        let id = doc
+            .attribute_str(root, "id")
+            .map(str::to_owned)
+            .unwrap_or_default();
+        return Ok(WireMessage::InterestsAck { id });
     }
     if local == "error" {
         return Ok(WireMessage::ControlError(StanzaError::from_element(
@@ -275,6 +358,24 @@ pub fn encode_open(
     grammars: &Grammars<'_>,
     exi_cfg: &ExiCodecConfig,
 ) -> Result<Vec<u8>, TransportError> {
+    encode_open_with_options(
+        strings, namespaces, to, from, None, None, encoding, grammars, exi_cfg,
+    )
+}
+
+/// Build and encode an `<open/>` framing frame with optional `mode` and `encoding` negotiation.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_open_with_options(
+    strings: &GlobalStrings,
+    namespaces: &ProtocolNamespaces,
+    to: &str,
+    from: Option<&str>,
+    mode: Option<PeerMode>,
+    negotiated_encoding: Option<WireEncoding>,
+    wire_encoding: WireEncoding,
+    grammars: &Grammars<'_>,
+    exi_cfg: &ExiCodecConfig,
+) -> Result<Vec<u8>, TransportError> {
     let mut doc = Document::new(strings);
     let root = doc.new_element((namespaces.framing.as_str(), "open"))?;
     doc.set_root(root)?;
@@ -283,7 +384,13 @@ pub fn encode_open(
         doc.set_attribute(root, "from", frm)?;
     }
     doc.set_attribute(root, "version", "1.0")?;
-    encode_doc(&doc, encoding, grammars, exi_cfg)
+    if let Some(m) = mode {
+        doc.set_attribute(root, "mode", m.as_str())?;
+    }
+    if let Some(enc) = negotiated_encoding {
+        doc.set_attribute(root, "encoding", &enc.to_string())?;
+    }
+    encode_doc(&doc, wire_encoding, grammars, exi_cfg)
 }
 
 /// Build and encode a `<close/>` framing frame.
@@ -310,7 +417,21 @@ pub fn encode_interests(
     grammars: &Grammars<'_>,
     exi_cfg: &ExiCodecConfig,
 ) -> Result<Vec<u8>, TransportError> {
-    let doc = encode_interests_doc(strings, &namespaces.interest, mode, interests)
+    let doc = encode_interests_doc_with_id(strings, &namespaces.interest, None, mode, interests)
+        .map_err(|err| TransportError::Protocol(err.to_string()))?;
+    encode_doc(&doc, encoding, grammars, exi_cfg)
+}
+
+/// Build and encode an `<interests-ack id="..."/>` acknowledgement frame.
+pub fn encode_interests_ack(
+    strings: &GlobalStrings,
+    namespaces: &ProtocolNamespaces,
+    id: &str,
+    encoding: WireEncoding,
+    grammars: &Grammars<'_>,
+    exi_cfg: &ExiCodecConfig,
+) -> Result<Vec<u8>, TransportError> {
+    let doc = encode_interests_ack_doc(strings, &namespaces.interest, id)
         .map_err(|err| TransportError::Protocol(err.to_string()))?;
     encode_doc(&doc, encoding, grammars, exi_cfg)
 }
@@ -323,8 +444,23 @@ pub fn encode_control_error(
     grammars: &Grammars<'_>,
     exi_cfg: &ExiCodecConfig,
 ) -> Result<Vec<u8>, TransportError> {
+    encode_control_error_with_id(strings, None, error, encoding, grammars, exi_cfg)
+}
+
+/// Build and encode a top-level `<error/>` control frame with an optional correlation `id`.
+pub fn encode_control_error_with_id(
+    strings: &GlobalStrings,
+    id: Option<&str>,
+    error: &StanzaError,
+    encoding: WireEncoding,
+    grammars: &Grammars<'_>,
+    exi_cfg: &ExiCodecConfig,
+) -> Result<Vec<u8>, TransportError> {
     let mut doc = Document::new(strings);
     let root = error.to_element(&mut doc)?;
+    if let Some(id) = id {
+        doc.set_attribute(root, "id", id)?;
+    }
     doc.set_root(root)?;
     encode_doc(&doc, encoding, grammars, exi_cfg)
 }
@@ -578,9 +714,29 @@ fn to_pattern_allows(allowed: &str, requested: &str) -> bool {
             let r_norm = req_suffix.trim_end_matches('.').to_lowercase();
             return r_norm == a_norm || r_norm.ends_with(&format!(".{a_norm}"));
         }
+        if let Some(req_bare) = requested.strip_suffix("/*") {
+            return JID::parse(req_bare).is_ok_and(|j| j.matches(allowed));
+        }
         return JID::parse(requested).is_ok_and(|j| j.matches(allowed));
     }
     if requested.starts_with("*.") {
+        return false;
+    }
+    if let Some(allowed_bare) = allowed.strip_suffix("/*") {
+        let Ok(a) = JID::parse(allowed_bare) else {
+            return false;
+        };
+        if !a.is_bare() {
+            return false;
+        }
+        if let Some(req_bare) = requested.strip_suffix("/*") {
+            return JID::parse(req_bare).is_ok_and(|r| r == a);
+        }
+        return JID::parse(requested).is_ok_and(|r| {
+            r.local() == a.local() && r.domain() == a.domain() && r.resource().is_some()
+        });
+    }
+    if requested.ends_with("/*") {
         return false;
     }
     match (JID::parse(allowed), JID::parse(requested)) {
@@ -684,6 +840,10 @@ impl AclPolicy {
 pub struct ServerConfig {
     pub domain: String,
     pub listen_addr: SocketAddr,
+    /// Optional Unix domain socket path (`AF_UNIX`) for local edges such as Apache `mod_xmpp`.
+    pub unix_listen_path: Option<PathBuf>,
+    /// Optional octal permissions applied to `unix_listen_path` (e.g. `0o660`).
+    pub unix_socket_mode: Option<u32>,
     pub upstream_addr: Option<SocketAddr>,
     pub upstream_server_name: Option<String>,
     pub max_frame_size: usize,
@@ -700,6 +860,8 @@ impl ServerConfig {
         Self {
             domain: domain.into(),
             listen_addr,
+            unix_listen_path: None,
+            unix_socket_mode: None,
             upstream_addr: None,
             upstream_server_name: None,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
@@ -734,11 +896,91 @@ enum ServerEvent {
     UpstreamDisconnected,
 }
 
-type IqOriginMap = Rc<RefCell<HashMap<String, VecDeque<Option<u64>>>>>;
+const IQ_ORIGIN_TTL: Duration = Duration::from_secs(60);
+const IQ_ORIGIN_PRUNE_THRESHOLD: usize = 512;
+
+type IqOriginKey = (String, Option<String>);
+
+struct IqOriginEntry {
+    origin: Option<u64>,
+    created: Instant,
+}
+
+/// Collision-safe, bounded IQ reply correlation table keyed by `(id, requester_full_jid)`.
+#[derive(Default)]
+struct IqOriginTracker {
+    map: HashMap<IqOriginKey, VecDeque<IqOriginEntry>>,
+    total: usize,
+}
+
+impl IqOriginTracker {
+    fn record(&mut self, id: String, requester: Option<String>, origin: Option<u64>) {
+        if self.total >= IQ_ORIGIN_PRUNE_THRESHOLD {
+            self.prune_expired();
+        }
+        self.map
+            .entry((id, requester))
+            .or_default()
+            .push_back(IqOriginEntry {
+                origin,
+                created: Instant::now(),
+            });
+        self.total += 1;
+    }
+
+    fn take_reply(&mut self, id: &str, to_full: Option<String>) -> Option<Option<u64>> {
+        if let Some(res) = self.pop_key(id, to_full.clone()) {
+            return Some(res);
+        }
+        if to_full.is_some() {
+            return self.pop_key(id, None);
+        }
+        None
+    }
+
+    fn pop_key(&mut self, id: &str, requester: Option<String>) -> Option<Option<u64>> {
+        let key = (id.to_owned(), requester);
+        let q = self.map.get_mut(&key)?;
+        let entry = q.pop_front()?;
+        self.total = self.total.saturating_sub(1);
+        if q.is_empty() {
+            self.map.remove(&key);
+        }
+        Some(entry.origin)
+    }
+
+    fn remove_specific(&mut self, id: &str, requester: Option<String>, target: Option<u64>) {
+        let key = (id.to_owned(), requester);
+        if let Some(q) = self.map.get_mut(&key) {
+            if let Some(pos) = q.iter().position(|e| e.origin == target) {
+                q.remove(pos);
+                self.total = self.total.saturating_sub(1);
+            }
+            if q.is_empty() {
+                self.map.remove(&key);
+            }
+        }
+    }
+
+    fn prune_expired(&mut self) {
+        let now = Instant::now();
+        let mut kept = 0usize;
+        self.map.retain(|_, q| {
+            q.retain(|e| now.duration_since(e.created) <= IQ_ORIGIN_TTL);
+            kept += q.len();
+            !q.is_empty()
+        });
+        self.total = kept;
+    }
+}
+
+type IqOriginMap = Rc<RefCell<IqOriginTracker>>;
 
 struct PeerState {
     owner: OwnerId,
     sans: Vec<String>,
+    mode: PeerMode,
+    encoding: Rc<Cell<WireEncoding>>,
     tx: mpsc::UnboundedSender<Vec<u8>>,
     interests: Vec<Interest>,
 }
@@ -747,17 +989,42 @@ struct PeerState {
 pub struct RouterServer {
     config: ServerConfig,
     listener: TcpListener,
+    #[cfg(unix)]
+    unix_listener: Option<UnixListener>,
     local_addr: SocketAddr,
 }
 
 impl RouterServer {
-    /// Bind the listening TCP socket and prepare the server.
+    /// Bind the listening TCP socket (and optional Unix socket) and prepare the server.
     pub async fn bind(config: ServerConfig) -> Result<Self, TransportError> {
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
+
+        #[cfg(unix)]
+        let unix_listener = if let Some(ref path) = config.unix_listen_path {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let ul = UnixListener::bind(path)?;
+            if let Some(mode) = config.unix_socket_mode {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+            }
+            Some(ul)
+        } else {
+            None
+        };
+
         Ok(Self {
             config,
             listener,
+            #[cfg(unix)]
+            unix_listener,
             local_addr,
         })
     }
@@ -808,16 +1075,16 @@ impl RouterServer {
         }
 
         // Spawn accept loop on tokio tasks (I/O + TLS only).
+        let next_peer_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let listener = self.listener;
         let ev_tx_accept = ev_tx.clone();
+        let next_pid_tcp = Arc::clone(&next_peer_id);
         let accept_task = tokio::spawn(async move {
-            let mut next_peer_id = 1u64;
             loop {
                 let Ok((stream, addr)) = listener.accept().await else {
                     break;
                 };
-                let peer_id = next_peer_id;
-                next_peer_id += 1;
+                let peer_id = next_pid_tcp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let ev_tx = ev_tx_accept.clone();
                 let acceptor = tls_acceptor.clone();
                 tokio::spawn(async move {
@@ -850,6 +1117,29 @@ impl RouterServer {
             }
         });
 
+        #[cfg(unix)]
+        let unix_accept_task = self.unix_listener.map(|unix_listener| {
+            let ev_tx_unix = ev_tx.clone();
+            let next_pid_unix = Arc::clone(&next_peer_id);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = unix_listener.accept().await else {
+                        break;
+                    };
+                    let peer_id = next_pid_unix.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let sans = extract_peer_sans_from_unix(&stream);
+                    let ev_tx = ev_tx_unix.clone();
+                    let (out_tx, out_rx) = mpsc::unbounded_channel();
+                    let _ = ev_tx.send(ServerEvent::PeerConnected {
+                        peer_id,
+                        sans,
+                        tx: out_tx,
+                    });
+                    tokio::spawn(pump_peer(peer_id, stream, framing, out_rx, ev_tx));
+                }
+            })
+        });
+
         // Core single-threaded router loop owning `GlobalStrings`.
         let strings = GlobalStrings::new(GlobalConfig::new())?;
         let attached = self.config.exi_codec.attach_all(&strings)?;
@@ -857,8 +1147,8 @@ impl RouterServer {
         let grammars = &attached.default;
         let router = Router::new(&strings, &self.config.domain);
         let peers: Rc<RefCell<HashMap<u64, PeerState>>> = Rc::new(RefCell::new(HashMap::new()));
-        // Tracks origin peer for in-flight IQ requests: (iq_id) -> queue of peer_ids (None = upstream).
-        let iq_origins: IqOriginMap = Rc::new(RefCell::new(HashMap::new()));
+        // Tracks origin peer for in-flight IQ requests: (iq_id, requester_full_jid) -> origin.
+        let iq_origins: IqOriginMap = Rc::new(RefCell::new(IqOriginTracker::default()));
         let upstream_tx: Rc<RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>> =
             Rc::new(RefCell::new(None));
 
@@ -882,6 +1172,8 @@ impl RouterServer {
                             peers.borrow_mut().insert(peer_id, PeerState {
                                 owner,
                                 sans,
+                                mode: PeerMode::Peer,
+                                encoding: Rc::new(Cell::new(encoding)),
                                 tx,
                                 interests: Vec::new(),
                             });
@@ -898,7 +1190,6 @@ impl RouterServer {
                                 grammars,
                                 namespaces,
                                 exi_cfg,
-                                encoding,
                                 acl,
                                 &router,
                                 &peers,
@@ -909,12 +1200,14 @@ impl RouterServer {
                             ).await;
                         }
                         ServerEvent::UpstreamConnected { tx } => {
-                            // Send <open/> upstream.
-                            if let Ok(open_bytes) = encode_open(
+                            // Send <open mode="router"/> upstream.
+                            if let Ok(open_bytes) = encode_open_with_options(
                                 &strings,
                                 namespaces,
                                 &self.config.domain,
                                 Some(&self.config.domain),
+                                Some(PeerMode::Router),
+                                Some(encoding),
                                 encoding,
                                 grammars,
                                 exi_cfg,
@@ -995,6 +1288,14 @@ impl RouterServer {
         }
 
         accept_task.abort();
+        #[cfg(unix)]
+        if let Some(task) = unix_accept_task {
+            task.abort();
+        }
+        #[cfg(unix)]
+        if let Some(ref path) = self.config.unix_listen_path {
+            let _ = std::fs::remove_file(path);
+        }
         Ok(())
     }
 }
@@ -1006,7 +1307,6 @@ async fn handle_peer_frame<'g>(
     grammars: &Grammars<'g>,
     namespaces: &ProtocolNamespaces,
     exi_cfg: &ExiCodecConfig,
-    encoding: WireEncoding,
     acl: &AclPolicy,
     router: &Router<'g>,
     peers: &Rc<RefCell<HashMap<u64, PeerState>>>,
@@ -1015,12 +1315,23 @@ async fn handle_peer_frame<'g>(
     peer_id: u64,
     frame: &[u8],
 ) {
+    let sniffed_encoding = match sniff(frame) {
+        Sniff::Exi { .. } => WireEncoding::Exi,
+        Sniff::NotExi | Sniff::NeedMoreData => WireEncoding::Xml,
+    };
+    let peer_encoding_cell = peers.borrow().get(&peer_id).map(|p| Rc::clone(&p.encoding));
+    let peer_encoding = peer_encoding_cell
+        .as_ref()
+        .map(|c| c.get())
+        .unwrap_or(sniffed_encoding);
+
     let msg = match decode_wire_message_with_registry(strings, frame, registry, namespaces) {
         Ok(m) => m,
         Err(err) => {
             tracing::warn!(peer_id, error = %err, "malformed wire frame");
             let stz_err = StanzaError::bad_request(err.to_string());
-            if let Ok(bytes) = encode_control_error(strings, &stz_err, encoding, grammars, exi_cfg)
+            if let Ok(bytes) =
+                encode_control_error(strings, &stz_err, peer_encoding, grammars, exi_cfg)
                 && let Some(peer) = peers.borrow().get(&peer_id)
             {
                 let _ = peer.tx.send(bytes);
@@ -1030,19 +1341,35 @@ async fn handle_peer_frame<'g>(
     };
 
     match msg {
-        WireMessage::Open { .. } => {
-            let domain = router.domain();
-            if let Ok(reply) = encode_open(
-                strings,
-                namespaces,
-                &domain,
-                Some(&domain),
-                encoding,
-                grammars,
-                exi_cfg,
-            ) && let Some(peer) = peers.borrow().get(&peer_id)
-            {
-                let _ = peer.tx.send(reply);
+        WireMessage::Open { mode, encoding, .. } => {
+            let negotiated = encoding.unwrap_or(sniffed_encoding);
+            let tx_opt = {
+                let mut st = peers.borrow_mut();
+                if let Some(peer) = st.get_mut(&peer_id) {
+                    if let Some(m) = mode {
+                        peer.mode = m;
+                    }
+                    peer.encoding.set(negotiated);
+                    Some((peer.mode, peer.tx.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((active_mode, tx)) = tx_opt {
+                let domain = router.domain();
+                if let Ok(reply) = encode_open_with_options(
+                    strings,
+                    namespaces,
+                    &domain,
+                    Some(&domain),
+                    Some(active_mode),
+                    Some(negotiated),
+                    negotiated,
+                    grammars,
+                    exi_cfg,
+                ) {
+                    let _ = tx.send(reply);
+                }
             }
         }
         WireMessage::Close => {
@@ -1050,11 +1377,16 @@ async fn handle_peer_frame<'g>(
                 router.unregister_owner(peer.owner);
             }
         }
+        WireMessage::InterestsAck { .. } => {}
         WireMessage::ControlError(err) => {
             tracing::warn!(peer_id, error = %err, "received control error from peer");
         }
-        WireMessage::Interests { mode, interests } => {
-            let (owner, sans, peer_tx, mut current_interests) = {
+        WireMessage::Interests {
+            id,
+            mode,
+            interests,
+        } => {
+            let (owner, sans, enc_cell, peer_tx) = {
                 let st = peers.borrow();
                 let Some(peer) = st.get(&peer_id) else {
                     return;
@@ -1062,10 +1394,11 @@ async fn handle_peer_frame<'g>(
                 (
                     peer.owner,
                     peer.sans.clone(),
+                    Rc::clone(&peer.encoding),
                     peer.tx.clone(),
-                    peer.interests.clone(),
                 )
             };
+            let current_enc = enc_cell.get();
 
             // Enforce SAN ACL before accepting any interest mutation.
             if mode != InterestMode::Remove {
@@ -1073,9 +1406,14 @@ async fn handle_peer_frame<'g>(
                     if let Err(err) = acl.authorize(&sans, item) {
                         tracing::warn!(peer_id, error = %err, "rejected unauthorized interest");
                         let stz_err = StanzaError::forbidden(err.to_string());
-                        if let Ok(bytes) =
-                            encode_control_error(strings, &stz_err, encoding, grammars, exi_cfg)
-                        {
+                        if let Ok(bytes) = encode_control_error_with_id(
+                            strings,
+                            id.as_deref(),
+                            &stz_err,
+                            current_enc,
+                            grammars,
+                            exi_cfg,
+                        ) {
                             let _ = peer_tx.send(bytes);
                         }
                         return;
@@ -1083,33 +1421,19 @@ async fn handle_peer_frame<'g>(
                 }
             }
 
-            match mode {
-                InterestMode::Replace => {
-                    current_interests = interests;
-                }
-                InterestMode::Add => {
-                    for item in interests {
-                        if !current_interests.contains(&item) {
-                            current_interests.push(item);
-                        }
-                    }
-                }
-                InterestMode::Remove => {
-                    current_interests.retain(|existing| !interests.contains(existing));
-                }
-            }
-
             let exi_for_handler = exi_cfg.clone();
             let tx_for_handler = peer_tx.clone();
+            let enc_for_handler = Rc::clone(&enc_cell);
             let handler = async_handler(move |stanza: Stanza<'g>| {
                 let tx = tx_for_handler.clone();
                 let exi_c = exi_for_handler.clone();
+                let out_enc = enc_for_handler.get();
                 async move {
                     let g = exi_c
                         .grammars
                         .attach(stanza_strings_hint(strings))
                         .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                    let bytes = encode_doc(stanza.document(), encoding, &g, &exi_c)
+                    let bytes = encode_doc(stanza.document(), out_enc, &g, &exi_c)
                         .map_err(|e| HandlerError::Internal(e.to_string()))?;
                     tx.send(bytes)
                         .map_err(|_| HandlerError::Internal("peer disconnected".to_owned()))?;
@@ -1117,66 +1441,113 @@ async fn handle_peer_frame<'g>(
                 }
             });
 
-            let entries = current_interests
-                .iter()
-                .cloned()
-                .map(|i| (i, Rc::clone(&handler)))
-                .collect();
+            let op_res = match mode {
+                InterestMode::Replace => {
+                    let entries = interests
+                        .iter()
+                        .cloned()
+                        .map(|i| (i, Rc::clone(&handler)))
+                        .collect();
+                    router.replace_owner_interests(owner, entries).map(|_| ())
+                }
+                InterestMode::Add => {
+                    let entries = interests
+                        .iter()
+                        .cloned()
+                        .map(|i| (i, Rc::clone(&handler)))
+                        .collect();
+                    router.add_owner_interests(owner, entries).map(|_| ())
+                }
+                InterestMode::Remove => {
+                    router.remove_owner_interests(owner, &interests);
+                    Ok(())
+                }
+            };
 
-            match router.replace_owner_interests(owner, entries) {
-                Ok(_) => {
+            match op_res {
+                Ok(()) => {
                     if let Some(peer) = peers.borrow_mut().get_mut(&peer_id) {
-                        peer.interests = current_interests;
+                        match mode {
+                            InterestMode::Replace => peer.interests = interests,
+                            InterestMode::Add => {
+                                for item in interests {
+                                    if !peer.interests.contains(&item) {
+                                        peer.interests.push(item);
+                                    }
+                                }
+                            }
+                            InterestMode::Remove => {
+                                peer.interests
+                                    .retain(|existing| !interests.contains(existing));
+                            }
+                        }
+                    }
+                    if let Some(ref ack_id) = id
+                        && let Ok(bytes) = encode_interests_ack(
+                            strings,
+                            namespaces,
+                            ack_id,
+                            current_enc,
+                            grammars,
+                            exi_cfg,
+                        )
+                    {
+                        let _ = peer_tx.send(bytes);
                     }
                 }
                 Err(err) => {
                     let stz_err = StanzaError::bad_request(err.to_string());
-                    if let Ok(bytes) =
-                        encode_control_error(strings, &stz_err, encoding, grammars, exi_cfg)
-                    {
+                    if let Ok(bytes) = encode_control_error_with_id(
+                        strings,
+                        id.as_deref(),
+                        &stz_err,
+                        current_enc,
+                        grammars,
+                        exi_cfg,
+                    ) {
                         let _ = peer_tx.send(bytes);
                     }
                 }
             }
         }
         WireMessage::Stanza(stanza) => {
-            // Route IQ replies back to the originating peer if tracked.
+            // Route IQ replies back to the originating peer if tracked; otherwise fall through to `to`-based routing.
             if stanza.is_iq_reply()
                 && let Some(id) = stanza.id()
             {
-                let origin = iq_origins
-                    .borrow_mut()
-                    .get_mut(id)
-                    .and_then(|q| q.pop_front());
+                let to_full = stanza.to().map(|j| j.full());
+                let origin = iq_origins.borrow_mut().take_reply(id, to_full);
                 if let Some(Some(origin_peer)) = origin {
-                    if let Ok(bytes) = encode_doc(stanza.document(), encoding, grammars, exi_cfg)
-                        && let Some(peer) = peers.borrow().get(&origin_peer)
+                    let target = peers
+                        .borrow()
+                        .get(&origin_peer)
+                        .map(|p| (p.encoding.get(), p.tx.clone()));
+                    if let Some((out_enc, tx)) = target
+                        && let Ok(bytes) = encode_doc(stanza.document(), out_enc, grammars, exi_cfg)
                     {
-                        let _ = peer.tx.send(bytes);
+                        let _ = tx.send(bytes);
                     }
-                    cleanup_origin_entry(iq_origins, id);
                     return;
                 }
                 if origin == Some(None) {
-                    if let Ok(bytes) = encode_doc(stanza.document(), encoding, grammars, exi_cfg)
+                    if let Ok(bytes) =
+                        encode_doc(stanza.document(), peer_encoding, grammars, exi_cfg)
                         && let Some(tx) = upstream_tx.borrow().as_ref()
                     {
                         let _ = tx.send(bytes);
                     }
-                    cleanup_origin_entry(iq_origins, id);
                     return;
                 }
             }
 
-            let tracked_iq_id = if stanza.is_iq_request() {
+            let tracked_iq = if stanza.is_iq_request() {
                 if let Some(id) = stanza.id() {
                     let id = id.to_owned();
+                    let requester = stanza.from().map(|j| j.full());
                     iq_origins
                         .borrow_mut()
-                        .entry(id.clone())
-                        .or_default()
-                        .push_back(Some(peer_id));
-                    Some(id)
+                        .record(id.clone(), requester.clone(), Some(peer_id));
+                    Some((id, requester))
                 } else {
                     None
                 }
@@ -1184,14 +1555,31 @@ async fn handle_peer_frame<'g>(
                 None
             };
 
-            let owner = peers.borrow().get(&peer_id).map(|p| p.owner);
-            match router.dispatch_with_options(stanza, false, owner).await {
+            let (owner, mode) = match peers.borrow().get(&peer_id) {
+                Some(p) => (Some(p.owner), p.mode),
+                None => (None, PeerMode::Peer),
+            };
+            // Only router-to-router links exclude their own owner (for loop prevention).
+            // Direct peers and multiplexed C2S edges (mod_xmpp) allow same-edge hairpinning.
+            let exclude_owner = if mode == PeerMode::Router {
+                owner
+            } else {
+                None
+            };
+
+            match router
+                .dispatch_with_options(stanza, false, exclude_owner)
+                .await
+            {
                 Ok(Some(reply)) => {
                     // Synchronous reply (e.g., <service-unavailable/> at root).
-                    if let Some(id) = tracked_iq_id {
-                        remove_specific_origin(iq_origins, &id, Some(peer_id));
+                    if let Some((id, requester)) = tracked_iq {
+                        iq_origins
+                            .borrow_mut()
+                            .remove_specific(&id, requester, Some(peer_id));
                     }
-                    if let Ok(bytes) = encode_doc(reply.document(), encoding, grammars, exi_cfg)
+                    if let Ok(bytes) =
+                        encode_doc(reply.document(), peer_encoding, grammars, exi_cfg)
                         && let Some(peer) = peers.borrow().get(&peer_id)
                     {
                         let _ = peer.tx.send(bytes);
@@ -1200,8 +1588,10 @@ async fn handle_peer_frame<'g>(
                 Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(peer_id, error = %err, "dispatch error for peer stanza");
-                    if let Some(id) = tracked_iq_id {
-                        remove_specific_origin(iq_origins, &id, Some(peer_id));
+                    if let Some((id, requester)) = tracked_iq {
+                        iq_origins
+                            .borrow_mut()
+                            .remove_specific(&id, requester, Some(peer_id));
                     }
                 }
             }
@@ -1232,7 +1622,9 @@ async fn handle_upstream_frame<'g>(
     };
 
     match msg {
-        WireMessage::Open { .. } | WireMessage::Interests { .. } => {}
+        WireMessage::Open { .. }
+        | WireMessage::Interests { .. }
+        | WireMessage::InterestsAck { .. } => {}
         WireMessage::Close => {
             *upstream_tx.borrow_mut() = None;
             router.disconnect_upstream();
@@ -1244,30 +1636,30 @@ async fn handle_upstream_frame<'g>(
             if stanza.is_iq_reply()
                 && let Some(id) = stanza.id()
             {
-                let origin = iq_origins
-                    .borrow_mut()
-                    .get_mut(id)
-                    .and_then(|q| q.pop_front());
+                let to_full = stanza.to().map(|j| j.full());
+                let origin = iq_origins.borrow_mut().take_reply(id, to_full);
                 if let Some(Some(origin_peer)) = origin {
-                    if let Ok(bytes) = encode_doc(stanza.document(), encoding, grammars, exi_cfg)
-                        && let Some(peer) = peers.borrow().get(&origin_peer)
+                    let target = peers
+                        .borrow()
+                        .get(&origin_peer)
+                        .map(|p| (p.encoding.get(), p.tx.clone()));
+                    if let Some((out_enc, tx)) = target
+                        && let Ok(bytes) = encode_doc(stanza.document(), out_enc, grammars, exi_cfg)
                     {
-                        let _ = peer.tx.send(bytes);
+                        let _ = tx.send(bytes);
                     }
-                    cleanup_origin_entry(iq_origins, id);
                     return;
                 }
             }
 
-            let tracked_iq_id = if stanza.is_iq_request() {
+            let tracked_iq = if stanza.is_iq_request() {
                 if let Some(id) = stanza.id() {
                     let id = id.to_owned();
+                    let requester = stanza.from().map(|j| j.full());
                     iq_origins
                         .borrow_mut()
-                        .entry(id.clone())
-                        .or_default()
-                        .push_back(None);
-                    Some(id)
+                        .record(id.clone(), requester.clone(), None);
+                    Some((id, requester))
                 } else {
                     None
                 }
@@ -1277,8 +1669,10 @@ async fn handle_upstream_frame<'g>(
 
             match router.dispatch_with_options(stanza, true, None).await {
                 Ok(Some(reply)) => {
-                    if let Some(id) = tracked_iq_id {
-                        remove_specific_origin(iq_origins, &id, None);
+                    if let Some((id, requester)) = tracked_iq {
+                        iq_origins
+                            .borrow_mut()
+                            .remove_specific(&id, requester, None);
                     }
                     if let Ok(bytes) = encode_doc(reply.document(), encoding, grammars, exi_cfg)
                         && let Some(tx) = upstream_tx.borrow().as_ref()
@@ -1300,21 +1694,18 @@ fn stanza_strings_hint(s: &GlobalStrings) -> &GlobalStrings {
     s
 }
 
-fn cleanup_origin_entry(map: &IqOriginMap, id: &str) {
-    let mut m = map.borrow_mut();
-    if m.get(id).is_some_and(VecDeque::is_empty) {
-        m.remove(id);
-    }
-}
-
-fn remove_specific_origin(map: &IqOriginMap, id: &str, target: Option<u64>) {
-    let mut m = map.borrow_mut();
-    if let Some(q) = m.get_mut(id) {
-        if let Some(pos) = q.iter().position(|x| *x == target) {
-            q.remove(pos);
+#[cfg(unix)]
+fn extract_peer_sans_from_unix(stream: &UnixStream) -> Vec<String> {
+    match stream.peer_cred() {
+        Ok(cred) => {
+            vec![
+                format!("unix:uid={}", cred.uid()),
+                format!("unix:gid={}", cred.gid()),
+            ]
         }
-        if q.is_empty() {
-            m.remove(id);
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read Unix peer credentials");
+            Vec::new()
         }
     }
 }
@@ -1427,6 +1818,26 @@ pub struct PeerClient {
 }
 
 impl PeerClient {
+    /// Connect over a Unix domain socket (`AF_UNIX`).
+    #[cfg(unix)]
+    pub async fn connect_unix(
+        path: impl AsRef<Path>,
+        encoding: WireEncoding,
+        namespaces: ProtocolNamespaces,
+        exi_codec: ExiCodecConfig,
+    ) -> Result<Self, TransportError> {
+        let stream = UnixStream::connect(path).await?;
+        let (r, w) = tokio::io::split(stream);
+        Ok(Self {
+            reader: Box::new(r),
+            writer: Box::new(w),
+            framing: LengthPrefixedFraming::default(),
+            encoding,
+            namespaces,
+            exi_codec,
+        })
+    }
+
     /// Connect over plaintext TCP.
     pub async fn connect_tcp(
         addr: SocketAddr,
@@ -1486,14 +1897,28 @@ impl PeerClient {
 
     /// Send an `<open/>` header.
     pub async fn open(&mut self, to: &str, from: Option<&str>) -> Result<(), TransportError> {
+        self.open_with_options(to, from, None, Some(self.encoding))
+            .await
+    }
+
+    /// Send an `<open/>` header with explicit `mode` and negotiated `encoding`.
+    pub async fn open_with_options(
+        &mut self,
+        to: &str,
+        from: Option<&str>,
+        mode: Option<PeerMode>,
+        negotiated_encoding: Option<WireEncoding>,
+    ) -> Result<(), TransportError> {
         let bytes = {
             let strings = GlobalStrings::new(GlobalConfig::new())?;
             let grammars = self.exi_codec.grammars.attach(&strings)?;
-            encode_open(
+            encode_open_with_options(
                 &strings,
                 &self.namespaces,
                 to,
                 from,
+                mode,
+                negotiated_encoding,
                 self.encoding,
                 &grammars,
                 &self.exi_codec,
@@ -1508,18 +1933,28 @@ impl PeerClient {
         mode: InterestMode,
         interests: &[Interest],
     ) -> Result<(), TransportError> {
+        self.send_interests_with_id(None, mode, interests).await
+    }
+
+    /// Send an `<interests/>` announcement with an optional correlation `id`.
+    pub async fn send_interests_with_id(
+        &mut self,
+        id: Option<&str>,
+        mode: InterestMode,
+        interests: &[Interest],
+    ) -> Result<(), TransportError> {
         let bytes = {
             let strings = GlobalStrings::new(GlobalConfig::new())?;
             let grammars = self.exi_codec.grammars.attach(&strings)?;
-            encode_interests(
+            let doc = encode_interests_doc_with_id(
                 &strings,
-                &self.namespaces,
+                &self.namespaces.interest,
+                id,
                 mode,
                 interests,
-                self.encoding,
-                &grammars,
-                &self.exi_codec,
-            )?
+            )
+            .map_err(|err| TransportError::Protocol(err.to_string()))?;
+            encode_doc(&doc, self.encoding, &grammars, &self.exi_codec)?
         };
         self.send_raw(&bytes).await
     }
@@ -1597,5 +2032,24 @@ mod tests {
         // Wrong SAN
         let wrong_san = vec!["DNS:evil.internal".to_owned()];
         assert!(policy.authorize(&wrong_san, &ok).is_err());
+
+        // Resource-wildcard subsumption
+        assert!(to_pattern_allows("*.example.com", "alice@example.com/*"));
+        assert!(to_pattern_allows(
+            "alice@example.com/*",
+            "alice@example.com/web"
+        ));
+        assert!(to_pattern_allows(
+            "alice@example.com/*",
+            "alice@example.com/*"
+        ));
+        assert!(!to_pattern_allows(
+            "alice@example.com/web",
+            "alice@example.com/*"
+        ));
+        assert!(!to_pattern_allows(
+            "alice@example.com/*",
+            "alice@example.com"
+        ));
     }
 }
