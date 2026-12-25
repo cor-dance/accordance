@@ -105,7 +105,20 @@ impl StanzaError {
 
     /// Build an `<error type="...">` element inside `doc`.
     pub fn to_element(&self, doc: &mut Document<'_>) -> Result<NodeId, exi::Error> {
-        let err = doc.new_element("error")?;
+        self.to_element_in_ns(doc, "")
+    }
+
+    /// Build an `<error type="...">` element inheriting `parent_ns` when non-empty.
+    pub fn to_element_in_ns(
+        &self,
+        doc: &mut Document<'_>,
+        parent_ns: &str,
+    ) -> Result<NodeId, exi::Error> {
+        let err = if parent_ns.is_empty() {
+            doc.new_element("error")?
+        } else {
+            doc.new_element((parent_ns, "error"))?
+        };
         doc.set_attribute(err, "type", &self.error_type)?;
         let cond = doc.new_element((STANZA_ERROR_NS, self.condition.as_str()))?;
         doc.append_child(err, cond)?;
@@ -587,7 +600,7 @@ impl<'g> Stanza<'g> {
         if let Some(to) = self.to_raw() {
             doc.set_attribute(root, "from", to)?;
         }
-        let err_el = error.to_element(&mut doc)?;
+        let err_el = error.to_element_in_ns(&mut doc, ns)?;
         doc.append_child(root, err_el)?;
         Ok(Stanza {
             doc,
@@ -873,7 +886,10 @@ mod tests {
             .make_error(&strings, &StanzaError::service_unavailable())
             .unwrap();
         assert_eq!(err.namespace(), crate::protocol::JABBER_CLIENT_NS);
-        assert!(err.to_xml().unwrap().contains(r#"xmlns="jabber:client""#));
+        let err_xml = err.to_xml().unwrap();
+        assert!(err_xml.contains(r#"xmlns="jabber:client""#));
+        assert!(err_xml.contains(r#"<error type="cancel">"#));
+        assert!(!err_xml.contains(r#"xmlns="""#));
 
         let res = req.make_iq_result(&strings).unwrap();
         assert_eq!(res.namespace(), crate::protocol::JABBER_CLIENT_NS);

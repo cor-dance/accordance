@@ -820,7 +820,7 @@ fn build_error_from_template<'g>(
     if let Some(to) = &tmpl.to {
         doc.set_attribute(root, "from", to)?;
     }
-    let err_el = err.to_element(&mut doc)?;
+    let err_el = err.to_element_in_ns(&mut doc, &tmpl.namespace)?;
     doc.append_child(root, err_el)?;
     Stanza::from_document(doc)
 }
