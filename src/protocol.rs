@@ -47,6 +47,9 @@ pub const XMPP_ADDR_OID: &str = "1.3.6.1.5.5.7.8.5";
 /// Default maximum length-prefixed wire frame size (1 MiB).
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
 
+/// Default bounded outbound frame queue capacity per connected peer or upstream link.
+pub const DEFAULT_OUTBOUND_QUEUE_CAPACITY: usize = 1024;
+
 /// Configurable framing and interest control namespaces.
 ///
 /// Keeping these configurable allows deployments to adopt future XEP

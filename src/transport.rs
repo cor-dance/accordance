@@ -30,6 +30,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::extensions::GeneralName;
@@ -42,7 +43,8 @@ use crate::interest::{
 };
 use crate::jid::{JID, domain_within};
 use crate::protocol::{
-    DEFAULT_MAX_FRAME_SIZE, ExiCodecConfig, ProtocolNamespaces, WireEncoding, XMPP_ADDR_OID,
+    DEFAULT_MAX_FRAME_SIZE, DEFAULT_OUTBOUND_QUEUE_CAPACITY, ExiCodecConfig, ProtocolNamespaces,
+    WireEncoding, XMPP_ADDR_OID,
 };
 use crate::router::{HandlerError, Router, async_handler};
 use crate::stanza::{Stanza, StanzaError, StanzaKind};
@@ -907,6 +909,10 @@ pub struct ServerConfig {
     pub upstream_addr: Option<SocketAddr>,
     pub upstream_server_name: Option<String>,
     pub max_frame_size: usize,
+    /// Bounded outbound frame queue capacity per peer or upstream connection.
+    pub outbound_queue_capacity: usize,
+    /// Optional interval for emitting zero-length (`0x00000000`) keepalive frames when idle.
+    pub keepalive_interval: Option<Duration>,
     pub encoding: WireEncoding,
     pub namespaces: ProtocolNamespaces,
     pub exi_codec: ExiCodecConfig,
@@ -925,6 +931,8 @@ impl ServerConfig {
             upstream_addr: None,
             upstream_server_name: None,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE_CAPACITY,
+            keepalive_interval: None,
             encoding: WireEncoding::Xml,
             namespaces: ProtocolNamespaces::default(),
             exi_codec: ExiCodecConfig::default(),
@@ -947,6 +955,8 @@ impl ServerConfig {
             upstream_addr: None,
             upstream_server_name: None,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE_CAPACITY,
+            keepalive_interval: None,
             encoding: WireEncoding::Xml,
             namespaces: ProtocolNamespaces::default(),
             exi_codec: ExiCodecConfig::default(),
@@ -960,7 +970,8 @@ enum ServerEvent {
     PeerConnected {
         peer_id: u64,
         sans: Vec<String>,
-        tx: mpsc::UnboundedSender<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
+        disconnect: oneshot::Sender<()>,
     },
     PeerFrame {
         peer_id: u64,
@@ -970,7 +981,8 @@ enum ServerEvent {
         peer_id: u64,
     },
     UpstreamConnected {
-        tx: mpsc::UnboundedSender<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
+        disconnect: oneshot::Sender<()>,
     },
     UpstreamFrame {
         frame: Vec<u8>,
@@ -1063,8 +1075,85 @@ struct PeerState {
     sans: Vec<String>,
     mode: PeerMode,
     encoding: Rc<Cell<WireEncoding>>,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
+    disconnect: Option<oneshot::Sender<()>>,
     interests: Vec<Interest>,
+}
+
+struct UpstreamConn {
+    tx: mpsc::Sender<Vec<u8>>,
+    disconnect: Option<oneshot::Sender<()>>,
+}
+
+type UpstreamState = Rc<RefCell<Option<UpstreamConn>>>;
+
+fn evict_peer(peer_id: u64, peers: &Rc<RefCell<HashMap<u64, PeerState>>>, router: &Router<'_>) {
+    let removed = peers.borrow_mut().remove(&peer_id);
+    if let Some(peer) = removed {
+        if let Some(tx) = peer.disconnect {
+            let _ = tx.send(());
+        }
+        router.unregister_owner(peer.owner);
+    }
+}
+
+fn send_to_peer(
+    peer_id: u64,
+    bytes: Vec<u8>,
+    peers: &Rc<RefCell<HashMap<u64, PeerState>>>,
+    router: &Router<'_>,
+) -> bool {
+    let res = {
+        let st = peers.borrow();
+        let Some(peer) = st.get(&peer_id) else {
+            return false;
+        };
+        peer.tx.try_send(bytes)
+    };
+    match res {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!(peer_id, "outbound queue full; disconnecting slow peer");
+            evict_peer(peer_id, peers, router);
+            false
+        }
+        Err(TrySendError::Closed(_)) => {
+            evict_peer(peer_id, peers, router);
+            false
+        }
+    }
+}
+
+fn evict_upstream(upstream: &UpstreamState, router: &Router<'_>) {
+    let conn = upstream.borrow_mut().take();
+    if let Some(c) = conn {
+        if let Some(tx) = c.disconnect {
+            let _ = tx.send(());
+        }
+        router.disconnect_upstream();
+    }
+}
+
+fn send_to_upstream(bytes: Vec<u8>, upstream: &UpstreamState, router: &Router<'_>) -> bool {
+    let res = {
+        let st = upstream.borrow();
+        let Some(conn) = st.as_ref() else {
+            return false;
+        };
+        conn.tx.try_send(bytes)
+    };
+    match res {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!("upstream outbound queue full; disconnecting slow upstream");
+            evict_upstream(upstream, router);
+            false
+        }
+        Err(TrySendError::Closed(_)) => {
+            evict_upstream(upstream, router);
+            false
+        }
+    }
 }
 
 /// Bound stanza router server ready to run inside a [`tokio::task::LocalSet`].
@@ -1152,7 +1241,9 @@ impl RouterServer {
         let framing = LengthPrefixedFraming {
             max_frame_size: self.config.max_frame_size,
         };
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<ServerEvent>();
+        let outbound_capacity = self.config.outbound_queue_capacity.max(1);
+        let keepalive = self.config.keepalive_interval;
+        let (ev_tx, mut ev_rx) = mpsc::channel::<ServerEvent>(4096);
 
         // Optionally connect to the upstream router.
         if let Some(upstream_addr) = self.config.upstream_addr {
@@ -1163,18 +1254,33 @@ impl RouterServer {
                 .clone()
                 .unwrap_or_else(|| self.config.domain.clone());
             let stream = TcpStream::connect(upstream_addr).await?;
-            let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(outbound_capacity);
+            let (disc_tx, disc_rx) = oneshot::channel::<()>();
             if let Some(connector) = tls_connector {
                 let server_name = ServerName::try_from(sni)
                     .map_err(|e| TransportError::Tls(format!("invalid upstream SNI: {e}")))?;
                 let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
                     TransportError::Tls(format!("upstream TLS handshake failed: {e}"))
                 })?;
-                let _ = ev_tx_up.send(ServerEvent::UpstreamConnected { tx: out_tx });
-                tokio::spawn(pump_upstream(tls_stream, framing, out_rx, ev_tx_up));
+                let _ = ev_tx_up
+                    .send(ServerEvent::UpstreamConnected {
+                        tx: out_tx,
+                        disconnect: disc_tx,
+                    })
+                    .await;
+                tokio::spawn(pump_upstream(
+                    tls_stream, framing, out_rx, disc_rx, keepalive, ev_tx_up,
+                ));
             } else {
-                let _ = ev_tx_up.send(ServerEvent::UpstreamConnected { tx: out_tx });
-                tokio::spawn(pump_upstream(stream, framing, out_rx, ev_tx_up));
+                let _ = ev_tx_up
+                    .send(ServerEvent::UpstreamConnected {
+                        tx: out_tx,
+                        disconnect: disc_tx,
+                    })
+                    .await;
+                tokio::spawn(pump_upstream(
+                    stream, framing, out_rx, disc_rx, keepalive, ev_tx_up,
+                ));
             }
         }
 
@@ -1201,21 +1307,33 @@ impl RouterServer {
                                 }
                             };
                             let sans = extract_peer_sans_from_tls(&tls_stream);
-                            let (out_tx, out_rx) = mpsc::unbounded_channel();
-                            let _ = ev_tx.send(ServerEvent::PeerConnected {
-                                peer_id,
-                                sans,
-                                tx: out_tx,
-                            });
-                            pump_peer(peer_id, tls_stream, framing, out_rx, ev_tx).await;
+                            let (out_tx, out_rx) = mpsc::channel(outbound_capacity);
+                            let (disc_tx, disc_rx) = oneshot::channel();
+                            let _ = ev_tx
+                                .send(ServerEvent::PeerConnected {
+                                    peer_id,
+                                    sans,
+                                    tx: out_tx,
+                                    disconnect: disc_tx,
+                                })
+                                .await;
+                            pump_peer(
+                                peer_id, tls_stream, framing, out_rx, disc_rx, keepalive, ev_tx,
+                            )
+                            .await;
                         } else {
-                            let (out_tx, out_rx) = mpsc::unbounded_channel();
-                            let _ = ev_tx.send(ServerEvent::PeerConnected {
-                                peer_id,
-                                sans: Vec::new(),
-                                tx: out_tx,
-                            });
-                            pump_peer(peer_id, stream, framing, out_rx, ev_tx).await;
+                            let (out_tx, out_rx) = mpsc::channel(outbound_capacity);
+                            let (disc_tx, disc_rx) = oneshot::channel();
+                            let _ = ev_tx
+                                .send(ServerEvent::PeerConnected {
+                                    peer_id,
+                                    sans: Vec::new(),
+                                    tx: out_tx,
+                                    disconnect: disc_tx,
+                                })
+                                .await;
+                            pump_peer(peer_id, stream, framing, out_rx, disc_rx, keepalive, ev_tx)
+                                .await;
                         }
                     });
                 }
@@ -1234,13 +1352,19 @@ impl RouterServer {
                     let peer_id = next_pid_unix.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let sans = extract_peer_sans_from_unix(&stream);
                     let ev_tx = ev_tx_unix.clone();
-                    let (out_tx, out_rx) = mpsc::unbounded_channel();
-                    let _ = ev_tx.send(ServerEvent::PeerConnected {
-                        peer_id,
-                        sans,
-                        tx: out_tx,
-                    });
-                    tokio::spawn(pump_peer(peer_id, stream, framing, out_rx, ev_tx));
+                    let (out_tx, out_rx) = mpsc::channel(outbound_capacity);
+                    let (disc_tx, disc_rx) = oneshot::channel();
+                    let _ = ev_tx
+                        .send(ServerEvent::PeerConnected {
+                            peer_id,
+                            sans,
+                            tx: out_tx,
+                            disconnect: disc_tx,
+                        })
+                        .await;
+                    tokio::spawn(pump_peer(
+                        peer_id, stream, framing, out_rx, disc_rx, keepalive, ev_tx,
+                    ));
                 }
             })
         });
@@ -1254,8 +1378,7 @@ impl RouterServer {
         let peers: Rc<RefCell<HashMap<u64, PeerState>>> = Rc::new(RefCell::new(HashMap::new()));
         // Tracks origin peer for in-flight IQ requests: (iq_id, requester_full_jid) -> origin.
         let iq_origins: IqOriginMap = Rc::new(RefCell::new(IqOriginTracker::default()));
-        let upstream_tx: Rc<RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>> =
-            Rc::new(RefCell::new(None));
+        let upstream: UpstreamState = Rc::new(RefCell::new(None));
 
         let encoding = self.config.encoding;
         let namespaces = &self.config.namespaces;
@@ -1272,7 +1395,7 @@ impl RouterServer {
                         break;
                     };
                     match ev {
-                        ServerEvent::PeerConnected { peer_id, sans, tx } => {
+                        ServerEvent::PeerConnected { peer_id, sans, tx, disconnect } => {
                             let owner = router.next_owner_id();
                             peers.borrow_mut().insert(peer_id, PeerState {
                                 owner,
@@ -1280,13 +1403,12 @@ impl RouterServer {
                                 mode: PeerMode::Peer,
                                 encoding: Rc::new(Cell::new(encoding)),
                                 tx,
+                                disconnect: Some(disconnect),
                                 interests: Vec::new(),
                             });
                         }
                         ServerEvent::PeerDisconnected { peer_id } => {
-                            if let Some(peer) = peers.borrow_mut().remove(&peer_id) {
-                                router.unregister_owner(peer.owner);
-                            }
+                            evict_peer(peer_id, &peers, &router);
                         }
                         ServerEvent::PeerFrame { peer_id, frame } => {
                             handle_peer_frame(
@@ -1300,12 +1422,16 @@ impl RouterServer {
                                 &router,
                                 &peers,
                                 &iq_origins,
-                                &upstream_tx,
+                                &upstream,
                                 peer_id,
                                 &frame,
                             ).await;
                         }
-                        ServerEvent::UpstreamConnected { tx } => {
+                        ServerEvent::UpstreamConnected { tx, disconnect } => {
+                            *upstream.borrow_mut() = Some(UpstreamConn {
+                                tx,
+                                disconnect: Some(disconnect),
+                            });
                             // Send <open mode="router"/> upstream.
                             if let Ok(open_bytes) = encode_open_with_options(
                                 &strings,
@@ -1318,13 +1444,13 @@ impl RouterServer {
                                 grammars,
                                 exi_cfg,
                             ) {
-                                let _ = tx.send(open_bytes);
+                                send_to_upstream(open_bytes, &upstream, &router);
                             }
-                            *upstream_tx.borrow_mut() = Some(tx.clone());
 
                             let ns_cloned = namespaces.clone();
                             let exi_cloned = exi_cfg.clone();
-                            let tx_sync = tx.clone();
+                            let up_sync = Rc::clone(&upstream);
+                            let router_sync = router.clone();
                             let strings_sync = router.strings();
                             let sync_fn = Rc::new(move |summary: &[Interest]| {
                                 let Ok(g) = exi_cloned.grammars.attach(strings_sync) else {
@@ -1339,15 +1465,17 @@ impl RouterServer {
                                     &g,
                                     &exi_cloned,
                                 ) {
-                                    let _ = tx_sync.send(bytes);
+                                    send_to_upstream(bytes, &up_sync, &router_sync);
                                 }
                             });
 
                             let exi_fwd = exi_cfg.clone();
-                            let tx_fwd = tx;
+                            let up_fwd = Rc::clone(&upstream);
+                            let router_fwd = router.clone();
                             let strings_fwd = router.strings();
                             let forward = async_handler(move |stanza: Stanza<'_>| {
-                                let tx_fwd = tx_fwd.clone();
+                                let up_fwd = Rc::clone(&up_fwd);
+                                let router_fwd = router_fwd.clone();
                                 let exi_fwd = exi_fwd.clone();
                                 async move {
                                     let g = exi_fwd
@@ -1361,17 +1489,16 @@ impl RouterServer {
                                         &exi_fwd,
                                     )
                                     .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                                    tx_fwd
-                                        .send(bytes)
-                                        .map_err(|_| HandlerError::Internal("upstream closed".to_owned()))?;
+                                    if !send_to_upstream(bytes, &up_fwd, &router_fwd) {
+                                        return Err(HandlerError::Internal("upstream closed".to_owned()));
+                                    }
                                     Ok(None)
                                 }
                             });
                             router.connect_remote_upstream(sync_fn, forward);
                         }
                         ServerEvent::UpstreamDisconnected => {
-                            *upstream_tx.borrow_mut() = None;
-                            router.disconnect_upstream();
+                            evict_upstream(&upstream, &router);
                         }
                         ServerEvent::UpstreamFrame { frame } => {
                             handle_upstream_frame(
@@ -1384,7 +1511,7 @@ impl RouterServer {
                                 &router,
                                 &peers,
                                 &iq_origins,
-                                &upstream_tx,
+                                &upstream,
                                 &frame,
                             ).await;
                         }
@@ -1420,7 +1547,7 @@ async fn handle_peer_frame<'g>(
     router: &Router<'g>,
     peers: &Rc<RefCell<HashMap<u64, PeerState>>>,
     iq_origins: &IqOriginMap,
-    upstream_tx: &Rc<RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    upstream: &UpstreamState,
     peer_id: u64,
     frame: &[u8],
 ) {
@@ -1446,9 +1573,8 @@ async fn handle_peer_frame<'g>(
                 peer_encoding,
                 grammars,
                 exi_cfg,
-            ) && let Some(peer) = peers.borrow().get(&peer_id)
-            {
-                let _ = peer.tx.send(bytes);
+            ) {
+                send_to_peer(peer_id, bytes, peers, router);
             }
             return;
         }
@@ -1457,19 +1583,19 @@ async fn handle_peer_frame<'g>(
     match msg {
         WireMessage::Open { mode, encoding, .. } => {
             let negotiated = encoding.unwrap_or(sniffed_encoding);
-            let tx_opt = {
+            let active_mode = {
                 let mut st = peers.borrow_mut();
                 if let Some(peer) = st.get_mut(&peer_id) {
                     if let Some(m) = mode {
                         peer.mode = m;
                     }
                     peer.encoding.set(negotiated);
-                    Some((peer.mode, peer.tx.clone()))
+                    Some(peer.mode)
                 } else {
                     None
                 }
             };
-            if let Some((active_mode, tx)) = tx_opt {
+            if let Some(active_mode) = active_mode {
                 let domain = router.domain();
                 if let Ok(reply) = encode_open_with_options(
                     strings,
@@ -1482,14 +1608,12 @@ async fn handle_peer_frame<'g>(
                     grammars,
                     exi_cfg,
                 ) {
-                    let _ = tx.send(reply);
+                    send_to_peer(peer_id, reply, peers, router);
                 }
             }
         }
         WireMessage::Close => {
-            if let Some(peer) = peers.borrow_mut().remove(&peer_id) {
-                router.unregister_owner(peer.owner);
-            }
+            evict_peer(peer_id, peers, router);
         }
         WireMessage::InterestsAck { .. } => {}
         WireMessage::ControlError(err) => {
@@ -1500,17 +1624,12 @@ async fn handle_peer_frame<'g>(
             mode,
             interests,
         } => {
-            let (owner, sans, enc_cell, peer_tx) = {
+            let (owner, sans, enc_cell) = {
                 let st = peers.borrow();
                 let Some(peer) = st.get(&peer_id) else {
                     return;
                 };
-                (
-                    peer.owner,
-                    peer.sans.clone(),
-                    Rc::clone(&peer.encoding),
-                    peer.tx.clone(),
-                )
+                (peer.owner, peer.sans.clone(), Rc::clone(&peer.encoding))
             };
             let current_enc = enc_cell.get();
 
@@ -1529,7 +1648,7 @@ async fn handle_peer_frame<'g>(
                             grammars,
                             exi_cfg,
                         ) {
-                            let _ = peer_tx.send(bytes);
+                            send_to_peer(peer_id, bytes, peers, router);
                         }
                         return;
                     }
@@ -1537,10 +1656,12 @@ async fn handle_peer_frame<'g>(
             }
 
             let exi_for_handler = exi_cfg.clone();
-            let tx_for_handler = peer_tx.clone();
+            let peers_for_handler = Rc::clone(peers);
+            let router_for_handler = router.clone();
             let enc_for_handler = Rc::clone(&enc_cell);
             let handler = async_handler(move |stanza: Stanza<'g>| {
-                let tx = tx_for_handler.clone();
+                let peers_c = Rc::clone(&peers_for_handler);
+                let router_c = router_for_handler.clone();
                 let exi_c = exi_for_handler.clone();
                 let out_enc = enc_for_handler.get();
                 async move {
@@ -1550,8 +1671,11 @@ async fn handle_peer_frame<'g>(
                         .map_err(|e| HandlerError::Internal(e.to_string()))?;
                     let bytes = encode_doc(stanza.document(), out_enc, &g, &exi_c)
                         .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                    tx.send(bytes)
-                        .map_err(|_| HandlerError::Internal("peer disconnected".to_owned()))?;
+                    if !send_to_peer(peer_id, bytes, &peers_c, &router_c) {
+                        return Err(HandlerError::Internal(
+                            "peer disconnected or outbound queue full".to_owned(),
+                        ));
+                    }
                     Ok(None)
                 }
             });
@@ -1607,7 +1731,7 @@ async fn handle_peer_frame<'g>(
                             exi_cfg,
                         )
                     {
-                        let _ = peer_tx.send(bytes);
+                        send_to_peer(peer_id, bytes, peers, router);
                     }
                 }
                 Err(err) => {
@@ -1621,7 +1745,7 @@ async fn handle_peer_frame<'g>(
                         grammars,
                         exi_cfg,
                     ) {
-                        let _ = peer_tx.send(bytes);
+                        send_to_peer(peer_id, bytes, peers, router);
                     }
                 }
             }
@@ -1634,23 +1758,19 @@ async fn handle_peer_frame<'g>(
                 let to_full = stanza.to().map(|j| j.full());
                 let origin = iq_origins.borrow_mut().take_reply(id, to_full);
                 if let Some(Some(origin_peer)) = origin {
-                    let target = peers
-                        .borrow()
-                        .get(&origin_peer)
-                        .map(|p| (p.encoding.get(), p.tx.clone()));
-                    if let Some((out_enc, tx)) = target
+                    let out_enc = peers.borrow().get(&origin_peer).map(|p| p.encoding.get());
+                    if let Some(out_enc) = out_enc
                         && let Ok(bytes) = encode_doc(stanza.document(), out_enc, grammars, exi_cfg)
                     {
-                        let _ = tx.send(bytes);
+                        send_to_peer(origin_peer, bytes, peers, router);
                     }
                     return;
                 }
                 if origin == Some(None) {
                     if let Ok(bytes) =
                         encode_doc(stanza.document(), upstream_encoding, grammars, exi_cfg)
-                        && let Some(tx) = upstream_tx.borrow().as_ref()
                     {
-                        let _ = tx.send(bytes);
+                        send_to_upstream(bytes, upstream, router);
                     }
                     return;
                 }
@@ -1696,9 +1816,8 @@ async fn handle_peer_frame<'g>(
                     }
                     if let Ok(bytes) =
                         encode_doc(reply.document(), peer_encoding, grammars, exi_cfg)
-                        && let Some(peer) = peers.borrow().get(&peer_id)
                     {
-                        let _ = peer.tx.send(bytes);
+                        send_to_peer(peer_id, bytes, peers, router);
                     }
                 }
                 Ok(None) => {}
@@ -1726,7 +1845,7 @@ async fn handle_upstream_frame<'g>(
     router: &Router<'g>,
     peers: &Rc<RefCell<HashMap<u64, PeerState>>>,
     iq_origins: &IqOriginMap,
-    upstream_tx: &Rc<RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    upstream: &UpstreamState,
     frame: &[u8],
 ) {
     let msg = match decode_wire_message_with_registry(strings, frame, registry, namespaces) {
@@ -1742,8 +1861,7 @@ async fn handle_upstream_frame<'g>(
         | WireMessage::Interests { .. }
         | WireMessage::InterestsAck { .. } => {}
         WireMessage::Close => {
-            *upstream_tx.borrow_mut() = None;
-            router.disconnect_upstream();
+            evict_upstream(upstream, router);
         }
         WireMessage::ControlError(err) => {
             tracing::warn!(error = %err, "upstream returned control error");
@@ -1755,14 +1873,11 @@ async fn handle_upstream_frame<'g>(
                 let to_full = stanza.to().map(|j| j.full());
                 let origin = iq_origins.borrow_mut().take_reply(id, to_full);
                 if let Some(Some(origin_peer)) = origin {
-                    let target = peers
-                        .borrow()
-                        .get(&origin_peer)
-                        .map(|p| (p.encoding.get(), p.tx.clone()));
-                    if let Some((out_enc, tx)) = target
+                    let out_enc = peers.borrow().get(&origin_peer).map(|p| p.encoding.get());
+                    if let Some(out_enc) = out_enc
                         && let Ok(bytes) = encode_doc(stanza.document(), out_enc, grammars, exi_cfg)
                     {
-                        let _ = tx.send(bytes);
+                        send_to_peer(origin_peer, bytes, peers, router);
                     }
                     return;
                 }
@@ -1790,10 +1905,8 @@ async fn handle_upstream_frame<'g>(
                             .borrow_mut()
                             .remove_specific(&id, requester, None);
                     }
-                    if let Ok(bytes) = encode_doc(reply.document(), encoding, grammars, exi_cfg)
-                        && let Some(tx) = upstream_tx.borrow().as_ref()
-                    {
-                        let _ = tx.send(bytes);
+                    if let Ok(bytes) = encode_doc(reply.document(), encoding, grammars, exi_cfg) {
+                        send_to_upstream(bytes, upstream, router);
                     }
                 }
                 Ok(None) => {}
@@ -1847,76 +1960,139 @@ async fn pump_peer<S>(
     peer_id: u64,
     stream: S,
     framing: LengthPrefixedFraming,
-    mut out_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    ev_tx: mpsc::UnboundedSender<ServerEvent>,
+    mut out_rx: mpsc::Receiver<Vec<u8>>,
+    mut disconnect_rx: oneshot::Receiver<()>,
+    keepalive: Option<Duration>,
+    ev_tx: mpsc::Sender<ServerEvent>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let write_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if framing.write_frame(&mut writer, &frame).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    loop {
-        match framing.read_frame(&mut reader).await {
-            Ok(Some(frame)) => {
-                if ev_tx
-                    .send(ServerEvent::PeerFrame { peer_id, frame })
-                    .is_err()
-                {
+    let read_loop = async {
+        loop {
+            match framing.read_frame(&mut reader).await {
+                Ok(Some(frame)) => {
+                    if frame.is_empty() {
+                        continue;
+                    }
+                    if ev_tx
+                        .send(ServerEvent::PeerFrame { peer_id, frame })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(peer_id, error = %err, "peer frame read error");
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(err) => {
-                tracing::warn!(peer_id, error = %err, "peer frame read error");
-                break;
+        }
+    };
+    let write_loop = async {
+        loop {
+            if let Some(interval) = keepalive {
+                tokio::select! {
+                    maybe_frame = out_rx.recv() => {
+                        let Some(frame) = maybe_frame else { break; };
+                        if framing.write_frame(&mut writer, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        if framing.write_frame(&mut writer, &[]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let Some(frame) = out_rx.recv().await else {
+                    break;
+                };
+                if framing.write_frame(&mut writer, &frame).await.is_err() {
+                    break;
+                }
             }
         }
-    }
+    };
 
-    write_task.abort();
-    let _ = ev_tx.send(ServerEvent::PeerDisconnected { peer_id });
+    tokio::select! {
+        _ = read_loop => {}
+        _ = write_loop => {}
+        _ = &mut disconnect_rx => {}
+    }
+    let _ = ev_tx.send(ServerEvent::PeerDisconnected { peer_id }).await;
 }
 
 async fn pump_upstream<S>(
     stream: S,
     framing: LengthPrefixedFraming,
-    mut out_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    ev_tx: mpsc::UnboundedSender<ServerEvent>,
+    mut out_rx: mpsc::Receiver<Vec<u8>>,
+    mut disconnect_rx: oneshot::Receiver<()>,
+    keepalive: Option<Duration>,
+    ev_tx: mpsc::Sender<ServerEvent>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let write_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if framing.write_frame(&mut writer, &frame).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    loop {
-        match framing.read_frame(&mut reader).await {
-            Ok(Some(frame)) => {
-                if ev_tx.send(ServerEvent::UpstreamFrame { frame }).is_err() {
+    let read_loop = async {
+        loop {
+            match framing.read_frame(&mut reader).await {
+                Ok(Some(frame)) => {
+                    if frame.is_empty() {
+                        continue;
+                    }
+                    if ev_tx
+                        .send(ServerEvent::UpstreamFrame { frame })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(error = %err, "upstream frame read error");
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(err) => {
-                tracing::warn!(error = %err, "upstream frame read error");
-                break;
+        }
+    };
+    let write_loop = async {
+        loop {
+            if let Some(interval) = keepalive {
+                tokio::select! {
+                    maybe_frame = out_rx.recv() => {
+                        let Some(frame) = maybe_frame else { break; };
+                        if framing.write_frame(&mut writer, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        if framing.write_frame(&mut writer, &[]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let Some(frame) = out_rx.recv().await else {
+                    break;
+                };
+                if framing.write_frame(&mut writer, &frame).await.is_err() {
+                    break;
+                }
             }
         }
-    }
+    };
 
-    write_task.abort();
-    let _ = ev_tx.send(ServerEvent::UpstreamDisconnected);
+    tokio::select! {
+        _ = read_loop => {}
+        _ = write_loop => {}
+        _ = &mut disconnect_rx => {}
+    }
+    let _ = ev_tx.send(ServerEvent::UpstreamDisconnected).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2004,6 +2180,11 @@ impl PeerClient {
     /// Send a raw pre-encoded frame.
     pub async fn send_raw(&mut self, payload: &[u8]) -> Result<(), TransportError> {
         self.framing.write_frame(&mut self.writer, payload).await
+    }
+
+    /// Send a zero-length (`0x00000000`) framing keepalive heartbeat.
+    pub async fn send_keepalive(&mut self) -> Result<(), TransportError> {
+        self.send_raw(&[]).await
     }
 
     /// Receive the next raw frame, or `Ok(None)` on EOF.

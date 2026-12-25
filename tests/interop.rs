@@ -325,6 +325,8 @@ fn mtls_tls13_and_san_acl_enforcement() {
         upstream_addr: None,
         upstream_server_name: None,
         max_frame_size: accordance::DEFAULT_MAX_FRAME_SIZE,
+        outbound_queue_capacity: accordance::DEFAULT_OUTBOUND_QUEUE_CAPACITY,
+        keepalive_interval: None,
         encoding: WireEncoding::Exi,
         namespaces: ProtocolNamespaces::default(),
         exi_codec: ExiCodecConfig::default(),

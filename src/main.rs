@@ -6,10 +6,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use accordance::{
-    AclPolicy, DEFAULT_MAX_FRAME_SIZE, ExiCodecConfig, ProtocolNamespaces, RouterServer,
-    ServerConfig, TlsMaterial, TlsPaths, WireEncoding,
+    AclPolicy, DEFAULT_MAX_FRAME_SIZE, DEFAULT_OUTBOUND_QUEUE_CAPACITY, ExiCodecConfig,
+    ProtocolNamespaces, RouterServer, ServerConfig, TlsMaterial, TlsPaths, WireEncoding,
 };
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -25,6 +26,8 @@ struct FileConfig {
     upstream: Option<String>,
     upstream_sni: Option<String>,
     max_frame_size: Option<usize>,
+    outbound_queue_capacity: Option<usize>,
+    keepalive_secs: Option<u64>,
     encoding: Option<WireEncoding>,
     grammar: Option<PathBuf>,
     namespaces: Option<ProtocolNamespaces>,
@@ -42,6 +45,8 @@ struct CliArgs {
     upstream: Option<String>,
     upstream_sni: Option<String>,
     max_frame_size: Option<usize>,
+    outbound_queue_capacity: Option<usize>,
+    keepalive_secs: Option<u64>,
     encoding: Option<WireEncoding>,
     framing_ns: Option<String>,
     interest_ns: Option<String>,
@@ -82,6 +87,20 @@ fn parse_args() -> Result<CliArgs, String> {
                         .map_err(|e| format!("invalid --max-frame-size {raw:?}: {e}"))?,
                 );
             }
+            "--outbound-queue-capacity" => {
+                let raw = need("--outbound-queue-capacity")?;
+                cli.outbound_queue_capacity = Some(
+                    raw.parse::<usize>()
+                        .map_err(|e| format!("invalid --outbound-queue-capacity {raw:?}: {e}"))?,
+                );
+            }
+            "--keepalive-secs" => {
+                let raw = need("--keepalive-secs")?;
+                cli.keepalive_secs = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --keepalive-secs {raw:?}: {e}"))?,
+                );
+            }
             "--encoding" => {
                 let raw = need("--encoding")?;
                 cli.encoding = Some(WireEncoding::from_str(&raw)?);
@@ -118,6 +137,9 @@ OPTIONS:
     --framing-ns <URI>        Override outbound framing namespace (RFC 7395 default)
     --interest-ns <URI>       Override outbound interest namespace (urn:xmpp:interest:0 default)
     --max-frame-size <BYTES>  Maximum frame size in bytes (default: {max_frame})
+    --outbound-queue-capacity <N>
+                              Bounded outbound frame queue per peer (default: {out_cap})
+    --keepalive-secs <SECS>   Optional zero-length keepalive interval in seconds (0 = disabled)
     --grammar <PATH>          Optional .exig grammar file for EXI streams
     --ca <PATH>               Internal CA PEM certificate (enables mTLS)
     --cert <PATH>             Instance leaf PEM certificate
@@ -126,6 +148,7 @@ OPTIONS:
     -V, --version             Print version information",
         version = env!("CARGO_PKG_VERSION"),
         max_frame = DEFAULT_MAX_FRAME_SIZE,
+        out_cap = DEFAULT_OUTBOUND_QUEUE_CAPACITY,
     );
 }
 
@@ -178,6 +201,16 @@ fn build_server_config(cli: CliArgs) -> Result<ServerConfig, String> {
         .max_frame_size
         .or(file_cfg.max_frame_size)
         .unwrap_or(DEFAULT_MAX_FRAME_SIZE);
+    let outbound_queue_capacity = cli
+        .outbound_queue_capacity
+        .or(file_cfg.outbound_queue_capacity)
+        .unwrap_or(DEFAULT_OUTBOUND_QUEUE_CAPACITY)
+        .max(1);
+    let keepalive_interval = cli
+        .keepalive_secs
+        .or(file_cfg.keepalive_secs)
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs);
     let encoding = cli
         .encoding
         .or(file_cfg.encoding)
@@ -223,6 +256,8 @@ fn build_server_config(cli: CliArgs) -> Result<ServerConfig, String> {
         upstream_addr,
         upstream_server_name,
         max_frame_size,
+        outbound_queue_capacity,
+        keepalive_interval,
         encoding,
         namespaces,
         exi_codec,

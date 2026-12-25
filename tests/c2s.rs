@@ -671,3 +671,161 @@ fn unix_only_mode_does_not_bind_tcp() {
     handle.join().unwrap();
     assert!(!sock_path.exists());
 }
+
+#[test]
+fn zero_length_keepalive_ignored_and_periodic_emitted() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut cfg = ServerConfig::plain_tcp("example.com", "127.0.0.1:0".parse().unwrap());
+    cfg.keepalive_interval = Some(Duration::from_millis(60));
+    let (addr, shutdown, handle) = spawn_server(cfg);
+
+    rt.block_on(async {
+        let ns = ProtocolNamespaces::default();
+        let exi_cfg = ExiCodecConfig::default();
+
+        let mut client =
+            PeerClient::connect_tcp(addr, WireEncoding::Xml, ns.clone(), exi_cfg.clone())
+                .await
+                .unwrap();
+        client
+            .open_with_options(
+                "example.com",
+                Some("keepalive.internal"),
+                Some(PeerMode::Peer),
+                Some(WireEncoding::Xml),
+            )
+            .await
+            .unwrap();
+        let open_ack = recv_frame_bytes(&mut client).await;
+        assert_eq!(decode_as_summary(&open_ack, &ns, &exi_cfg).0, "open");
+
+        // Inbound zero-length keepalive must be silently ignored (no <bad-request/>).
+        client.send_keepalive().await.unwrap();
+        client
+            .send_interests_with_id(
+                Some("ka-1"),
+                InterestMode::Add,
+                &[Interest::default().with_to("alice@example.com/ka")],
+            )
+            .await
+            .unwrap();
+
+        let mut saw_ack = false;
+        while !saw_ack {
+            let frame = recv_frame_bytes(&mut client).await;
+            if frame.is_empty() {
+                continue;
+            }
+            let (kind, id, _, _, _) = decode_as_summary(&frame, &ns, &exi_cfg);
+            assert_eq!(kind, "interests-ack");
+            assert_eq!(id.as_deref(), Some("ka-1"));
+            saw_ack = true;
+        }
+
+        // Wait idle longer than keepalive_interval; server must emit a zero-length frame.
+        let hb = tokio::time::timeout(Duration::from_millis(500), client.recv_raw())
+            .await
+            .expect("timed out waiting for server keepalive")
+            .expect("I/O error reading keepalive")
+            .expect("unexpected EOF");
+        assert!(hb.is_empty(), "expected zero-length keepalive frame");
+
+        client.close().await.unwrap();
+    });
+
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+}
+
+#[test]
+fn slow_consumer_disconnected_when_outbound_queue_full() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut cfg = ServerConfig::plain_tcp("example.com", "127.0.0.1:0".parse().unwrap());
+    cfg.outbound_queue_capacity = 2;
+    let (addr, shutdown, handle) = spawn_server(cfg);
+
+    rt.block_on(async {
+        let ns = ProtocolNamespaces::default();
+        let exi_cfg = ExiCodecConfig::default();
+
+        // Connect slow peer and register handler for slow@example.com/res, then STOP reading.
+        let mut slow =
+            PeerClient::connect_tcp(addr, WireEncoding::Xml, ns.clone(), exi_cfg.clone())
+                .await
+                .unwrap();
+        slow.open_with_options(
+            "example.com",
+            Some("slow.internal"),
+            Some(PeerMode::Peer),
+            Some(WireEncoding::Xml),
+        )
+        .await
+        .unwrap();
+        let _ = recv_frame_bytes(&mut slow).await;
+        slow.send_interests_with_id(
+            Some("slow-1"),
+            InterestMode::Add,
+            &[Interest::default().with_to("slow@example.com/res")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            decode_as_summary(&recv_frame_bytes(&mut slow).await, &ns, &exi_cfg).0,
+            "interests-ack"
+        );
+
+        let mut sender =
+            PeerClient::connect_tcp(addr, WireEncoding::Xml, ns.clone(), exi_cfg.clone())
+                .await
+                .unwrap();
+        sender
+            .open_with_options(
+                "example.com",
+                Some("sender.internal"),
+                Some(PeerMode::Peer),
+                Some(WireEncoding::Xml),
+            )
+            .await
+            .unwrap();
+        let _ = recv_frame_bytes(&mut sender).await;
+
+        // Send large messages (256 KiB each) to deterministically fill loopback TCP
+        // send/recv buffers and overflow the 2-frame bounded outbound queue.
+        let pad = "x".repeat(256 * 1024);
+        let msg_xml = format!(
+            r#"<message xmlns="jabber:client" type="chat" to="slow@example.com/res" from="sender@example.com/a"><body>{pad}</body></message>"#
+        );
+        for _ in 0..80 {
+            sender.send_stanza_xml(msg_xml.as_bytes()).await.unwrap();
+        }
+
+        // Poll with an IQ until slow peer is evicted and its interest is withdrawn.
+        let mut evicted = false;
+        for i in 0..20 {
+            let iq_id = format!("after-evict-{i}");
+            let iq_xml = format!(
+                r#"<iq xmlns="jabber:client" type="get" id="{iq_id}" to="slow@example.com/res" from="sender@example.com/a"><ping xmlns="urn:xmpp:ping"/></iq>"#
+            );
+            sender.send_stanza_xml(iq_xml.as_bytes()).await.unwrap();
+            if let Ok(Ok(Some(frame))) =
+                tokio::time::timeout(Duration::from_millis(100), sender.recv_raw()).await
+            {
+                let (kind, id, stype, _, _) = decode_as_summary(&frame, &ns, &exi_cfg);
+                assert_eq!(kind, "iq");
+                assert_eq!(id.as_deref(), Some(iq_id.as_str()));
+                assert_eq!(stype.as_deref(), Some("error"));
+                let err_xml = String::from_utf8(frame).unwrap();
+                assert!(err_xml.contains("service-unavailable"));
+                evicted = true;
+                break;
+            }
+        }
+        assert!(
+            evicted,
+            "slow consumer should have been evicted when outbound queue filled"
+        );
+    });
+
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+}

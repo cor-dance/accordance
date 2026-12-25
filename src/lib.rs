@@ -21,9 +21,9 @@ pub use interest::{
 };
 pub use jid::{JID, JidError};
 pub use protocol::{
-    AttachedGrammars, DEFAULT_MAX_FRAME_SIZE, DISCO_INFO_NS, DISCO_ITEMS_NS, ExiCodecConfig,
-    FRAMING_NS, INTEREST_NS, JABBER_CLIENT_NS, JABBER_SERVER_NS, ProtocolNamespaces,
-    STANZA_ERROR_NS, WireEncoding, XMPP_ADDR_OID,
+    AttachedGrammars, DEFAULT_MAX_FRAME_SIZE, DEFAULT_OUTBOUND_QUEUE_CAPACITY, DISCO_INFO_NS,
+    DISCO_ITEMS_NS, ExiCodecConfig, FRAMING_NS, INTEREST_NS, JABBER_CLIENT_NS, JABBER_SERVER_NS,
+    ProtocolNamespaces, STANZA_ERROR_NS, WireEncoding, XMPP_ADDR_OID,
 };
 pub use router::{
     HandlerError, HandlerFuture, Router, RouterError, StanzaHandler, SummarySync, async_handler,
