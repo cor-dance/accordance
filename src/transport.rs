@@ -316,7 +316,7 @@ fn decode_wire_doc<'g>(
             .unwrap_or_default();
         return Ok(WireMessage::InterestsAck { id });
     }
-    if local == "error" && (namespaces.is_interest_ns(uri) || uri.is_empty()) {
+    if local == "error" && namespaces.is_interest_ns(uri) {
         return Ok(WireMessage::ControlError(StanzaError::from_element(
             &doc, root,
         )));
@@ -709,10 +709,9 @@ impl AclRule {
 
 /// Checks whether `allowed` subsumes `requested` for a `to` JID pattern.
 ///
-/// Matches the exact grammar of [`JID::matches`] and `Interest::matches_envelope`:
-/// `*`, `""` (omitted `to`), `*.domain`, `*@domain/*`, `*@domain`,
-/// `local@domain/*`, exact `domain`, exact `local@domain`, and exact
-/// `local@domain/resource`.
+/// Matches [`JID::matches`] and `Interest::matches_envelope`:
+/// `*`, `""` (omitted `to`), `*.domain`, `*@domain`, `local@domain/*`,
+/// exact `domain`, exact `local@domain`, and exact `local@domain/resource`.
 fn to_pattern_allows(allowed: &str, requested: &str) -> bool {
     if allowed == "*" {
         return true;
@@ -735,50 +734,32 @@ fn to_pattern_allows(allowed: &str, requested: &str) -> bool {
             let r_norm = req_suffix.trim_end_matches('.').to_lowercase();
             return !r_norm.is_empty() && domain_within(&r_norm, &a_norm);
         }
-        if let Some(req_rest) = requested.strip_prefix("*@") {
-            let dom_raw = req_rest.strip_suffix("/*").unwrap_or(req_rest);
-            let r_norm = dom_raw.trim_end_matches('.').to_lowercase();
+        if let Some(req_dom) = requested.strip_prefix("*@") {
+            let r_norm = req_dom.trim_end_matches('.').to_lowercase();
             return !r_norm.is_empty()
                 && !r_norm.contains('@')
                 && !r_norm.contains('/')
                 && domain_within(&r_norm, &a_norm);
         }
-        if let Some(req_bare) = requested.strip_suffix("/*") {
-            return JID::parse(req_bare)
-                .is_ok_and(|j| j.is_bare() && domain_within(j.domain(), &a_norm));
-        }
-        return JID::parse(requested).is_ok_and(|j| domain_within(j.domain(), &a_norm));
+        let jid_str = requested.strip_suffix("/*").unwrap_or(requested);
+        return JID::parse(jid_str).is_ok_and(|j| domain_within(j.domain(), &a_norm));
     }
     if requested.starts_with("*.") {
         return false;
     }
-    if let Some(allowed_rest) = allowed.strip_prefix("*@") {
-        let (a_dom_raw, a_require_resource) = match allowed_rest.strip_suffix("/*") {
-            Some(d) => (d, true),
-            None => (allowed_rest, false),
-        };
-        let a_dom = a_dom_raw.trim_end_matches('.').to_lowercase();
+    if let Some(allowed_dom) = allowed.strip_prefix("*@") {
+        let a_dom = allowed_dom.trim_end_matches('.').to_lowercase();
         if a_dom.is_empty() || a_dom.contains('@') || a_dom.contains('/') {
             return false;
         }
-        if let Some(req_rest) = requested.strip_prefix("*@") {
-            let (r_dom_raw, r_require_resource) = match req_rest.strip_suffix("/*") {
-                Some(d) => (d, true),
-                None => (req_rest, false),
-            };
-            let r_dom = r_dom_raw.trim_end_matches('.').to_lowercase();
-            return a_require_resource == r_require_resource && r_dom == a_dom;
+        if let Some(req_dom) = requested.strip_prefix("*@") {
+            return req_dom.trim_end_matches('.').to_lowercase() == a_dom;
         }
         if let Some(req_bare) = requested.strip_suffix("/*") {
-            return a_require_resource
-                && JID::parse(req_bare)
-                    .is_ok_and(|j| j.local().is_some() && j.domain() == a_dom && j.is_bare());
+            return JID::parse(req_bare)
+                .is_ok_and(|j| j.local().is_some() && j.domain() == a_dom && j.is_bare());
         }
-        return JID::parse(requested).is_ok_and(|j| {
-            j.local().is_some()
-                && j.domain() == a_dom
-                && j.resource().is_some() == a_require_resource
-        });
+        return JID::parse(requested).is_ok_and(|j| j.local().is_some() && j.domain() == a_dom);
     }
     if requested.starts_with("*@") {
         return false;
@@ -1247,40 +1228,21 @@ impl RouterServer {
 
         // Optionally connect to the upstream router.
         if let Some(upstream_addr) = self.config.upstream_addr {
-            let ev_tx_up = ev_tx.clone();
             let sni = self
                 .config
                 .upstream_server_name
                 .clone()
                 .unwrap_or_else(|| self.config.domain.clone());
             let stream = TcpStream::connect(upstream_addr).await?;
-            let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(outbound_capacity);
-            let (disc_tx, disc_rx) = oneshot::channel::<()>();
             if let Some(connector) = tls_connector {
                 let server_name = ServerName::try_from(sni)
                     .map_err(|e| TransportError::Tls(format!("invalid upstream SNI: {e}")))?;
                 let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
                     TransportError::Tls(format!("upstream TLS handshake failed: {e}"))
                 })?;
-                let _ = ev_tx_up
-                    .send(ServerEvent::UpstreamConnected {
-                        tx: out_tx,
-                        disconnect: disc_tx,
-                    })
-                    .await;
-                tokio::spawn(pump_upstream(
-                    tls_stream, framing, out_rx, disc_rx, keepalive, ev_tx_up,
-                ));
+                spawn_upstream(tls_stream, framing, outbound_capacity, keepalive, &ev_tx).await;
             } else {
-                let _ = ev_tx_up
-                    .send(ServerEvent::UpstreamConnected {
-                        tx: out_tx,
-                        disconnect: disc_tx,
-                    })
-                    .await;
-                tokio::spawn(pump_upstream(
-                    stream, framing, out_rx, disc_rx, keepalive, ev_tx_up,
-                ));
+                spawn_upstream(stream, framing, outbound_capacity, keepalive, &ev_tx).await;
             }
         }
 
@@ -1307,33 +1269,9 @@ impl RouterServer {
                                 }
                             };
                             let sans = extract_peer_sans_from_tls(&tls_stream);
-                            let (out_tx, out_rx) = mpsc::channel(outbound_capacity);
-                            let (disc_tx, disc_rx) = oneshot::channel();
-                            let _ = ev_tx
-                                .send(ServerEvent::PeerConnected {
-                                    peer_id,
-                                    sans,
-                                    tx: out_tx,
-                                    disconnect: disc_tx,
-                                })
-                                .await;
-                            pump_peer(
-                                peer_id, tls_stream, framing, out_rx, disc_rx, keepalive, ev_tx,
-                            )
-                            .await;
+                            run_peer(peer_id, sans, tls_stream, framing, outbound_capacity, keepalive, ev_tx).await;
                         } else {
-                            let (out_tx, out_rx) = mpsc::channel(outbound_capacity);
-                            let (disc_tx, disc_rx) = oneshot::channel();
-                            let _ = ev_tx
-                                .send(ServerEvent::PeerConnected {
-                                    peer_id,
-                                    sans: Vec::new(),
-                                    tx: out_tx,
-                                    disconnect: disc_tx,
-                                })
-                                .await;
-                            pump_peer(peer_id, stream, framing, out_rx, disc_rx, keepalive, ev_tx)
-                                .await;
+                            run_peer(peer_id, Vec::new(), stream, framing, outbound_capacity, keepalive, ev_tx).await;
                         }
                     });
                 }
@@ -1351,19 +1289,14 @@ impl RouterServer {
                     };
                     let peer_id = next_pid_unix.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let sans = extract_peer_sans_from_unix(&stream);
-                    let ev_tx = ev_tx_unix.clone();
-                    let (out_tx, out_rx) = mpsc::channel(outbound_capacity);
-                    let (disc_tx, disc_rx) = oneshot::channel();
-                    let _ = ev_tx
-                        .send(ServerEvent::PeerConnected {
-                            peer_id,
-                            sans,
-                            tx: out_tx,
-                            disconnect: disc_tx,
-                        })
-                        .await;
-                    tokio::spawn(pump_peer(
-                        peer_id, stream, framing, out_rx, disc_rx, keepalive, ev_tx,
+                    tokio::spawn(run_peer(
+                        peer_id,
+                        sans,
+                        stream,
+                        framing,
+                        outbound_capacity,
+                        keepalive,
+                        ev_tx_unix.clone(),
                     ));
                 }
             })
@@ -1667,7 +1600,7 @@ async fn handle_peer_frame<'g>(
                 async move {
                     let g = exi_c
                         .grammars
-                        .attach(stanza_strings_hint(strings))
+                        .attach(strings)
                         .map_err(|e| HandlerError::Internal(e.to_string()))?;
                     let bytes = encode_doc(stanza.document(), out_enc, &g, &exi_c)
                         .map_err(|e| HandlerError::Internal(e.to_string()))?;
@@ -1918,11 +1851,6 @@ async fn handle_upstream_frame<'g>(
     }
 }
 
-#[inline]
-fn stanza_strings_hint(s: &GlobalStrings) -> &GlobalStrings {
-    s
-}
-
 #[cfg(unix)]
 fn extract_peer_sans_from_unix(stream: &UnixStream) -> Vec<String> {
     match stream.peer_cred() {
@@ -1956,85 +1884,82 @@ fn extract_peer_sans_from_tls(stream: &tokio_rustls::server::TlsStream<TcpStream
     }
 }
 
-async fn pump_peer<S>(
-    peer_id: u64,
+async fn spawn_upstream<S>(
     stream: S,
     framing: LengthPrefixedFraming,
-    mut out_rx: mpsc::Receiver<Vec<u8>>,
-    mut disconnect_rx: oneshot::Receiver<()>,
+    outbound_capacity: usize,
     keepalive: Option<Duration>,
-    ev_tx: mpsc::Sender<ServerEvent>,
+    ev_tx: &mpsc::Sender<ServerEvent>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let read_loop = async {
-        loop {
-            match framing.read_frame(&mut reader).await {
-                Ok(Some(frame)) => {
-                    if frame.is_empty() {
-                        continue;
-                    }
-                    if ev_tx
-                        .send(ServerEvent::PeerFrame { peer_id, frame })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    tracing::warn!(peer_id, error = %err, "peer frame read error");
-                    break;
-                }
-            }
-        }
-    };
-    let write_loop = async {
-        loop {
-            if let Some(interval) = keepalive {
-                tokio::select! {
-                    maybe_frame = out_rx.recv() => {
-                        let Some(frame) = maybe_frame else { break; };
-                        if framing.write_frame(&mut writer, &frame).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ = tokio::time::sleep(interval) => {
-                        if framing.write_frame(&mut writer, &[]).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                let Some(frame) = out_rx.recv().await else {
-                    break;
-                };
-                if framing.write_frame(&mut writer, &frame).await.is_err() {
-                    break;
-                }
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = read_loop => {}
-        _ = write_loop => {}
-        _ = &mut disconnect_rx => {}
-    }
-    let _ = ev_tx.send(ServerEvent::PeerDisconnected { peer_id }).await;
+    let (out_tx, out_rx) = mpsc::channel(outbound_capacity);
+    let (disc_tx, disc_rx) = oneshot::channel();
+    let _ = ev_tx
+        .send(ServerEvent::UpstreamConnected {
+            tx: out_tx,
+            disconnect: disc_tx,
+        })
+        .await;
+    tokio::spawn(pump_stream(
+        stream,
+        framing,
+        out_rx,
+        disc_rx,
+        keepalive,
+        ev_tx.clone(),
+        |frame| ServerEvent::UpstreamFrame { frame },
+        ServerEvent::UpstreamDisconnected,
+    ));
 }
 
-async fn pump_upstream<S>(
+async fn run_peer<S>(
+    peer_id: u64,
+    sans: Vec<String>,
+    stream: S,
+    framing: LengthPrefixedFraming,
+    outbound_capacity: usize,
+    keepalive: Option<Duration>,
+    ev_tx: mpsc::Sender<ServerEvent>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (out_tx, out_rx) = mpsc::channel(outbound_capacity);
+    let (disc_tx, disc_rx) = oneshot::channel();
+    let _ = ev_tx
+        .send(ServerEvent::PeerConnected {
+            peer_id,
+            sans,
+            tx: out_tx,
+            disconnect: disc_tx,
+        })
+        .await;
+    pump_stream(
+        stream,
+        framing,
+        out_rx,
+        disc_rx,
+        keepalive,
+        ev_tx,
+        move |frame| ServerEvent::PeerFrame { peer_id, frame },
+        ServerEvent::PeerDisconnected { peer_id },
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_stream<S, F>(
     stream: S,
     framing: LengthPrefixedFraming,
     mut out_rx: mpsc::Receiver<Vec<u8>>,
     mut disconnect_rx: oneshot::Receiver<()>,
     keepalive: Option<Duration>,
     ev_tx: mpsc::Sender<ServerEvent>,
+    on_frame: F,
+    on_disconnect: ServerEvent,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(Vec<u8>) -> ServerEvent,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let read_loop = async {
@@ -2044,17 +1969,13 @@ async fn pump_upstream<S>(
                     if frame.is_empty() {
                         continue;
                     }
-                    if ev_tx
-                        .send(ServerEvent::UpstreamFrame { frame })
-                        .await
-                        .is_err()
-                    {
+                    if ev_tx.send(on_frame(frame)).await.is_err() {
                         break;
                     }
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    tracing::warn!(error = %err, "upstream frame read error");
+                    tracing::warn!(error = %err, "frame read error");
                     break;
                 }
             }
@@ -2092,7 +2013,7 @@ async fn pump_upstream<S>(
         _ = write_loop => {}
         _ = &mut disconnect_rx => {}
     }
-    let _ = ev_tx.send(ServerEvent::UpstreamDisconnected).await;
+    let _ = ev_tx.send(on_disconnect).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2110,6 +2031,26 @@ pub struct PeerClient {
 }
 
 impl PeerClient {
+    fn from_stream<S>(
+        stream: S,
+        encoding: WireEncoding,
+        namespaces: ProtocolNamespaces,
+        exi_codec: ExiCodecConfig,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (r, w) = tokio::io::split(stream);
+        Self {
+            reader: Box::new(r),
+            writer: Box::new(w),
+            framing: LengthPrefixedFraming::default(),
+            encoding,
+            namespaces,
+            exi_codec,
+        }
+    }
+
     /// Connect over a Unix domain socket (`AF_UNIX`).
     #[cfg(unix)]
     pub async fn connect_unix(
@@ -2119,15 +2060,7 @@ impl PeerClient {
         exi_codec: ExiCodecConfig,
     ) -> Result<Self, TransportError> {
         let stream = UnixStream::connect(path).await?;
-        let (r, w) = tokio::io::split(stream);
-        Ok(Self {
-            reader: Box::new(r),
-            writer: Box::new(w),
-            framing: LengthPrefixedFraming::default(),
-            encoding,
-            namespaces,
-            exi_codec,
-        })
+        Ok(Self::from_stream(stream, encoding, namespaces, exi_codec))
     }
 
     /// Connect over plaintext TCP.
@@ -2138,15 +2071,7 @@ impl PeerClient {
         exi_codec: ExiCodecConfig,
     ) -> Result<Self, TransportError> {
         let stream = TcpStream::connect(addr).await?;
-        let (r, w) = tokio::io::split(stream);
-        Ok(Self {
-            reader: Box::new(r),
-            writer: Box::new(w),
-            framing: LengthPrefixedFraming::default(),
-            encoding,
-            namespaces,
-            exi_codec,
-        })
+        Ok(Self::from_stream(stream, encoding, namespaces, exi_codec))
     }
 
     /// Connect over TLS 1.3 mutual TLS.
@@ -2166,15 +2091,9 @@ impl PeerClient {
             .connect(sni, tcp)
             .await
             .map_err(|e| TransportError::Tls(format!("TLS connect failed: {e}")))?;
-        let (r, w) = tokio::io::split(tls_stream);
-        Ok(Self {
-            reader: Box::new(r),
-            writer: Box::new(w),
-            framing: LengthPrefixedFraming::default(),
-            encoding,
-            namespaces,
-            exi_codec,
-        })
+        Ok(Self::from_stream(
+            tls_stream, encoding, namespaces, exi_codec,
+        ))
     }
 
     /// Send a raw pre-encoded frame.
@@ -2354,27 +2273,17 @@ mod tests {
         assert!(!to_pattern_allows("example.com", "alice@example.com"));
         assert!(!to_pattern_allows("example.com", "alice@example.com/web"));
         assert!(!to_pattern_allows("example.com", "*@example.com"));
-        assert!(!to_pattern_allows("example.com", "*@example.com/*"));
 
-        // User-in-domain wildcards (`*@domain` and `*@domain/*`).
+        // User-in-domain wildcard (`*@domain` matches bare and full user JIDs in exact domain).
         assert!(to_pattern_allows("*.example.com", "*@example.com"));
-        assert!(to_pattern_allows("*.example.com", "*@example.com/*"));
         assert!(to_pattern_allows("*.example.com", "*@sub.example.com"));
         assert!(to_pattern_allows("*@example.com", "*@example.com"));
         assert!(to_pattern_allows("*@example.com", "alice@example.com"));
-        assert!(!to_pattern_allows("*@example.com", "alice@example.com/web"));
+        assert!(to_pattern_allows("*@example.com", "alice@example.com/web"));
+        assert!(to_pattern_allows("*@example.com", "alice@example.com/*"));
         assert!(!to_pattern_allows("*@example.com", "example.com"));
-        assert!(!to_pattern_allows("*@example.com", "*@example.com/*"));
-        assert!(to_pattern_allows("*@example.com/*", "*@example.com/*"));
-        assert!(to_pattern_allows("*@example.com/*", "alice@example.com/*"));
-        assert!(to_pattern_allows(
-            "*@example.com/*",
-            "alice@example.com/web"
-        ));
-        assert!(!to_pattern_allows("*@example.com/*", "alice@example.com"));
-        assert!(!to_pattern_allows("*@example.com/*", "example.com"));
-        assert!(!to_pattern_allows("*@example.com/*", "*@sub.example.com/*"));
-        assert!(!to_pattern_allows("alice@example.com/*", "*@example.com/*"));
+        assert!(!to_pattern_allows("*@example.com", "*@sub.example.com"));
+        assert!(!to_pattern_allows("alice@example.com/*", "*@example.com"));
 
         // Omitted-`to` (`""`) subsumption.
         assert!(to_pattern_allows("*", ""));

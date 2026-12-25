@@ -354,29 +354,28 @@ impl Interest {
     /// `to_rank`:
     /// - `0`: `"*"` (any JID, including omitted `to`)
     /// - `1`: `"*.domain"` (domain and subdomains)
-    /// - `2`: `"*@domain/*"` (any full user JID in exact domain)
-    /// - `3`: `"*@domain"` (any bare user JID in exact domain)
-    /// - `4`: `"local@domain/*"` (any full JID for user)
-    /// - `5`: `""` (omitted `to` only) or exact domain (`"example.com"`)
-    /// - `6`: exact bare JID (`"alice@example.com"`)
-    /// - `7`: exact full JID (`"alice@example.com/web"`)
+    /// - `2`: `"*@domain"` (any user JID in exact domain, bare or full)
+    /// - `3`: `"local@domain/*"` (any full JID for user)
+    /// - `4`: `""` (omitted `to` only) or exact domain (`"example.com"`)
+    /// - `5`: exact bare JID (`"alice@example.com"`)
+    /// - `6`: exact full JID (`"alice@example.com/web"`)
     pub fn specificity(&self) -> Specificity {
         let to_rank = if self.to == "*" {
             0
         } else if self.to.starts_with("*.") {
             1
         } else if self.to.starts_with("*@") {
-            if self.to.ends_with("/*") { 2 } else { 3 }
+            2
         } else if self.to.ends_with("/*") {
-            4
+            3
         } else if self.to.is_empty() {
-            5
+            4
         } else if self.to.contains('/') {
-            7
-        } else if self.to.contains('@') {
             6
-        } else {
+        } else if self.to.contains('@') {
             5
+        } else {
+            4
         };
         let kind_rank = if self.kind == "*" { 0 } else { 1 };
         let payload_rank = if self.payload == "*" {
@@ -745,10 +744,7 @@ fn decode_single_interest(
     if let Some(v) = doc.attribute(el, "kind") {
         item.kind = v;
     }
-    if let Some(v) = doc
-        .attribute(el, "stanza-type")
-        .or_else(|| doc.attribute(el, "stanza_type"))
-    {
+    if let Some(v) = doc.attribute(el, "stanza-type") {
         item.stanza_type = v;
     }
     if let Some(v) = doc.attribute(el, "to") {
@@ -972,7 +968,6 @@ mod tests {
         let ordered = [
             "*",
             "*.example.com",
-            "*@example.com/*",
             "*@example.com",
             "alice@example.com/*",
             "example.com",
@@ -994,7 +989,6 @@ mod tests {
                 > Interest::default().with_to("*").specificity()
         );
         assert!(Interest::default().with_to("*@example.com").is_wildcard());
-        assert!(Interest::default().with_to("*@example.com/*").is_wildcard());
         assert!(
             !Interest::default()
                 .with_kind("presence")

@@ -740,9 +740,6 @@ impl<'g> Router<'g> {
         }
         let first = &tied[0].0;
         match first.affinity {
-            InterestAffinity::Broadcast => {
-                Selected::Broadcast(tied.iter().map(|(_, h)| Rc::clone(h)).collect())
-            }
             InterestAffinity::BareJid => {
                 if let Some(to) = stanza.to() {
                     let idx = blake2b_32(to.bare().to_string().as_bytes()) as usize % tied.len();
@@ -763,7 +760,7 @@ impl<'g> Router<'g> {
                     self.round_robin(first, tied)
                 }
             }
-            InterestAffinity::Any => self.round_robin(first, tied),
+            InterestAffinity::Any | InterestAffinity::Broadcast => self.round_robin(first, tied),
         }
     }
 

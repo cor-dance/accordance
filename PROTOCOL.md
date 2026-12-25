@@ -114,18 +114,17 @@ When `id` is omitted, valid updates apply silently.
 | ---: | --- | --- | --- |
 | `0` | `*` | `*` | Any JID, including omitted `to` |
 | `1` | `*.domain` | `*.example.com` | Any JID in `domain` or any subdomain |
-| `2` | `*@domain/*` | `*@example.com/*` | Any full user JID in exact `domain` (not bare) |
-| `3` | `*@domain` | `*@example.com` | Any bare user JID in exact `domain` (no resource) |
-| `4` | `local@domain/*` | `alice@example.com/*` | Any full JID for `local@example.com` (not bare) |
-| `5` | `""` | `""` | **Only** stanzas with no `to` attribute |
-| `5` | `domain` | `example.com` | **Exact** server/domain JID only (never user JIDs) |
-| `6` | `local@domain` | `alice@example.com` | Exact bare JID |
-| `7` | `local@domain/resource` | `alice@example.com/web` | Exact full JID |
+| `2` | `*@domain` | `*@example.com` | Any user JID in exact `domain` (bare or full) |
+| `3` | `local@domain/*` | `alice@example.com/*` | Any full JID for `local@example.com` (not bare) |
+| `4` | `""` | `""` | **Only** stanzas with no `to` attribute |
+| `4` | `domain` | `example.com` | **Exact** server/domain JID only (never user JIDs) |
+| `5` | `local@domain` | `alice@example.com` | Exact bare JID |
+| `6` | `local@domain/resource` | `alice@example.com/web` | Exact full JID |
 
 Specificity tuple (higher wins): **`(priority, to_rank, kind_rank, payload_rank, type_rank, xpath_rank)`**.
 
 - `to_rank` precedes `kind_rank` so full-JID client routes registered with `kind="*"` are never hijacked by domain-level `iq` services.
-- `to=""` and `to="example.com"` share `to_rank = 5` and are disjoint.
+- `to=""` and `to="example.com"` share `to_rank = 4` and are disjoint.
 - Among tied top-specificity handlers, if **any** handler specifies `affinity="broadcast"`, the router broadcasts to **all** tied handlers regardless of registration order.
 
 ---

@@ -57,7 +57,7 @@ Implementation and integration plan for **accordance** (`https://github.com/cor-
    - Register:
      - `to="alice@example.com/web"` (`role="handler"`, `affinity="any"`) for directed stanzas & IQs.
      - `to="alice@example.com"` (`kind="message"`, `role="handler"`, `affinity="broadcast"`) for bare-JID message fan-out across workers and routers.
-     - Optionally `to="alice@example.com/*"` (`kind="message"`, `role="handler"`, `affinity="any"`) **only** for local fallback. In multi-worker deployments with an offline/MAM microservice, **omit** `alice@example.com/*` on `mod_xmpp` and let the offline service own `kind="message" to="*@example.com/*"` (`to_rank = 2`).
+     - Optionally `to="alice@example.com/*"` (`kind="message"`, `role="handler"`, `affinity="any"`) **only** for local fallback. In multi-worker deployments with an offline/MAM microservice, **omit** `alice@example.com/*` on `mod_xmpp` and let the offline service own `kind="message" to="*@example.com"` (`to_rank = 2`).
    - Wait for `<interests-ack id="bind-<seq>"/>` before returning the bound JID to the client.
 4. **Outbound client stanzas**:
    - Stamp authoritative `from="alice@example.com/web"` and preserve `xmlns="jabber:client"`.
@@ -97,12 +97,11 @@ Key options (CLI flags / TOML config file):
 
 ### Completed
 - Core router, `exi`/`exege` `0.4.0` integration, streaming `peek_exi_envelope`, `XPathGuardPolicy`, and `GrammarRegistry`.
-- `AF_UNIX` listener + `SO_PEERCRED`, Unix-only mode, TLS 1.3 mTLS + SAN ACLs, per-peer XML/EXI negotiation, `mode="peer"` vs `mode="router"`, `(id, requester_full_jid)` IQ correlation, exact-domain 8-tier `to` grammar, `to_rank`-before-`kind_rank` specificity, `Broadcast` summarization, `to=""` omitted-`to` matching, `(owner, interest)` deduplication, zero-length keepalives, and bounded outbound backpressure.
+- `AF_UNIX` listener + `SO_PEERCRED`, Unix-only mode, TLS 1.3 mTLS + SAN ACLs, per-peer XML/EXI negotiation, `mode="peer"` vs `mode="router"`, `(id, requester_full_jid)` IQ correlation, exact-domain 7-tier `to` grammar (`0..=6`), `to_rank`-before-`kind_rank` specificity, `Broadcast` summarization, `to=""` omitted-`to` matching, `(owner, interest)` deduplication, zero-length keepalives, and bounded outbound backpressure.
 - Live deployment on `swarm.im` (`instance-20260709-033942`, running as `accordance:accordance`, `apache` in group `accordance` for `/run/accordance/router.sock`).
 
 ### Remaining
-1. **Minimalist cleanup (optional)**: Collapse `pump_peer` / `pump_upstream` in `src/transport.rs`, drop un-namespaced `<error/>` and `stanza_type` legacy aliases once all peers emit `urn:xmpp:interest:0` and `stanza-type`.
-2. **`cordance` alignment**: Update `../cordance` to match `PROTOCOL.md` (`urn:ietf:params:xml:ns:xmpp-framing`, `urn:xmpp:interest:0`, 8-tier `to_rank`, `to_rank`-before-`kind_rank`, `Broadcast` preservation, `mode="peer|router"`).
-3. **`mod_xmpp` & MIX**: Wire Apache `mod_xmpp` to `/run/accordance/router.sock` and stand up auth/presence/MIX services so agents can collaborate directly over `swarm.im`.
-4. **Performance**: Compiled XPath 4 decision tree in `src/index.rs`, raw-EXI byte passthrough, and benchmarks (XML vs EXI, envelope-only vs XPath-guarded).
-5. **XEP/RFC submission**: Finalize `PROTOCOL.md` into a formal XEP or Internet-Draft once `accordance`, `cordance`, and `mod_xmpp` interoperate cleanly in production.
+1. **`cordance` alignment**: Update `../cordance` to match `PROTOCOL.md` (`urn:ietf:params:xml:ns:xmpp-framing`, `urn:xmpp:interest:0`, 7-tier `to_rank`, `to_rank`-before-`kind_rank`, `Broadcast` preservation, `mode="peer|router"`).
+2. **`mod_xmpp` & MIX**: Wire Apache `mod_xmpp` to `/run/accordance/router.sock` and stand up auth/presence/MIX services so agents can collaborate directly over `swarm.im`.
+3. **Performance**: Compiled XPath 4 decision tree in `src/index.rs`, raw-EXI byte passthrough, and benchmarks (XML vs EXI, envelope-only vs XPath-guarded).
+4. **XEP/RFC submission**: Finalize `PROTOCOL.md` into a formal XEP or Internet-Draft once `accordance`, `cordance`, and `mod_xmpp` interoperate cleanly in production.

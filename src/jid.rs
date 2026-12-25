@@ -172,8 +172,7 @@ impl JID {
     /// Rules:
     /// - `"*"` matches every JID.
     /// - `"*.example.com"` matches `example.com` and any `*.example.com` subdomain.
-    /// - `"*@example.com/*"` matches any full user JID (`local@example.com/<resource>`).
-    /// - `"*@example.com"` matches any bare user JID (`local@example.com`, no resource).
+    /// - `"*@example.com"` matches any user JID (`local@example.com` or `local@example.com/<res>`).
     /// - `"alice@example.com/*"` matches any full JID (`alice@example.com/<resource>`)
     ///   with a non-empty resourcepart, and does not match the bare JID.
     /// - `""` (empty string) never matches a parsed JID; omitted-`to` matching is
@@ -189,39 +188,26 @@ impl JID {
         }
         if let Some(suffix_raw) = pattern.strip_prefix("*.") {
             let suffix = suffix_raw.trim_end_matches('.').to_lowercase();
-            if suffix.is_empty() {
-                return false;
-            }
-            return domain_within(&self.domain, &suffix);
+            return !suffix.is_empty() && domain_within(&self.domain, &suffix);
         }
-        if let Some(rest) = pattern.strip_prefix("*@") {
-            let (dom_raw, require_resource) = match rest.strip_suffix("/*") {
-                Some(d) => (d, true),
-                None => (rest, false),
-            };
+        if let Some(dom_raw) = pattern.strip_prefix("*@") {
             let dom = dom_raw.trim_end_matches('.').to_lowercase();
-            if dom.is_empty() || dom.contains('@') || dom.contains('/') {
-                return false;
-            }
-            return self.local.is_some()
-                && self.domain == dom
-                && self.resource.is_some() == require_resource;
+            return !dom.is_empty()
+                && !dom.contains('@')
+                && !dom.contains('/')
+                && self.local.is_some()
+                && self.domain == dom;
         }
         if let Some(bare_str) = pattern.strip_suffix("/*") {
             let Ok(target) = JID::parse(bare_str) else {
                 return false;
             };
-            if target.is_bare() {
-                return self.local == target.local
-                    && self.domain == target.domain
-                    && self.resource.is_some();
-            }
-            return false;
+            return target.is_bare()
+                && self.local == target.local
+                && self.domain == target.domain
+                && self.resource.is_some();
         }
-        let Ok(target) = JID::parse(pattern) else {
-            return false;
-        };
-        self == &target
+        JID::parse(pattern).is_ok_and(|target| self == &target)
     }
 
     /// Check whether this JID equals `other`.
@@ -318,16 +304,12 @@ mod tests {
         assert!(!alice_full.matches("example.com"));
         assert!(!room.matches("muc.example.com"));
 
-        // User-in-domain wildcards (`*@domain` and `*@domain/*`).
+        // User-in-domain wildcard (`*@domain` matches bare and full user JIDs in exact domain).
         assert!(alice_bare.matches("*@example.com"));
-        assert!(!alice_full.matches("*@example.com"));
+        assert!(alice_full.matches("*@example.com"));
         assert!(!server.matches("*@example.com"));
+        assert!(room.matches("*@muc.example.com"));
         assert!(!room.matches("*@example.com"));
-        assert!(alice_full.matches("*@example.com/*"));
-        assert!(!alice_bare.matches("*@example.com/*"));
-        assert!(!server.matches("*@example.com/*"));
-        assert!(room.matches("*@muc.example.com/*"));
-        assert!(!room.matches("*@example.com/*"));
 
         // Empty pattern never matches a parsed JID.
         assert!(!server.matches(""));
